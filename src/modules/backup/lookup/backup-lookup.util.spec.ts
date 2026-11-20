@@ -2,6 +2,7 @@ import {
   buildFieldDiff,
   isPatientHistoryArtifact,
   matchPatientHistoryRow,
+  pickAllFields,
   pickWhitelistedFields,
 } from './backup-lookup.util';
 
@@ -89,6 +90,26 @@ describe('backup-lookup.util', () => {
         expect.arrayContaining(['patientstate', 'updated']),
       );
       expect(fields).not.toContain('name');
+    });
+  });
+
+  describe('pickAllFields', () => {
+    it('keeps every column on the backup row, including ones outside the short list', () => {
+      const fields = pickAllFields({
+        his_patienthistory_id: '1',
+        name: 'Old',
+        combineinfo: 'FULL_TEXT',
+        empty_col: '',
+        missing: null,
+      });
+
+      expect(fields).toEqual({
+        his_patienthistory_id: '1',
+        name: 'Old',
+        combineinfo: 'FULL_TEXT',
+        empty_col: null,
+        missing: null,
+      });
     });
   });
 

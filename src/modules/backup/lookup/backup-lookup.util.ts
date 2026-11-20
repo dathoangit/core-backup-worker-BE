@@ -51,15 +51,38 @@ export function matchPatientHistoryRow(
   return null;
 }
 
+function cellValue(raw: string | undefined | null): string | null {
+  if (raw === undefined || raw === null || raw === '') {
+    return null;
+  }
+
+  return String(raw);
+}
+
 export function pickWhitelistedFields(
   row: Record<string, string | undefined | null>,
 ): BackupLookupFields {
   const out: BackupLookupFields = {};
 
   for (const key of PATIENT_HISTORY_FIELD_WHITELIST) {
-    const raw = row[key];
-    out[key] =
-      raw === undefined || raw === null || raw === '' ? null : String(raw);
+    out[key] = cellValue(row[key]);
+  }
+
+  return out;
+}
+
+/** Every column present on the backup row. Empty cells become null. */
+export function pickAllFields(
+  row: Record<string, string | undefined | null>,
+): BackupLookupFields {
+  const out: BackupLookupFields = {};
+
+  for (const key of Object.keys(row)) {
+    if (!key) {
+      continue;
+    }
+
+    out[key] = cellValue(row[key]);
   }
 
   return out;

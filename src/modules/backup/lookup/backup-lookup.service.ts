@@ -23,7 +23,6 @@ import {
 import {
   type BackupLookupMatchedBy,
   type BackupLookupResponse,
-  PATIENT_HISTORY_FIELD_WHITELIST,
 } from './backup-lookup.types';
 import {
   buildFieldDiff,
@@ -31,7 +30,7 @@ import {
   isPatientHistoryArtifact,
   matchPatientHistoryRow,
   nullIfEmpty,
-  pickWhitelistedFields,
+  pickAllFields,
 } from './backup-lookup.util';
 import { iterateCsvRecords } from './csv-record-stream';
 
@@ -64,7 +63,7 @@ export class BackupLookupService {
     const plan = await this.restorePlan.buildPlan(DATABASE);
     const steps = plan.steps
       .filter((step) => isPatientHistoryArtifact(step.absolutePath))
-      .toReversed();
+      .reverse();
 
     if (steps.length === 0) {
       throw new NotFoundException(
@@ -88,7 +87,7 @@ export class BackupLookupService {
         continue;
       }
 
-      const fields = pickWhitelistedFields(hit.row);
+      const fields = pickAllFields(hit.row);
       const savedAt = await this.resolveSavedAt(step);
       const backup = {
         runId: step.runId,
@@ -260,18 +259,17 @@ export class BackupLookupService {
     try {
       await client.query(`SET TIME ZONE 'Asia/Ho_Chi_Minh'`);
       await client.query(`SET statement_timeout = 15000`);
-      const columns = PATIENT_HISTORY_FIELD_WHITELIST.join(', ');
       let sql: string;
       let params: string[];
 
       if (matchedBy === 'his_patientdocument') {
-        sql = `SELECT ${columns} FROM adempiere.his_patienthistory WHERE his_patientdocument = $1 LIMIT 1`;
+        sql = `SELECT * FROM adempiere.his_patienthistory WHERE his_patientdocument = $1 LIMIT 1`;
         params = [query];
       } else if (matchedBy === 'value') {
-        sql = `SELECT ${columns} FROM adempiere.his_patienthistory WHERE value = $1 LIMIT 1`;
+        sql = `SELECT * FROM adempiere.his_patienthistory WHERE value = $1 LIMIT 1`;
         params = [query];
       } else {
-        sql = `SELECT ${columns} FROM adempiere.his_patienthistory WHERE his_patienthistory_id::text = $1 LIMIT 1`;
+        sql = `SELECT * FROM adempiere.his_patienthistory WHERE his_patienthistory_id::text = $1 LIMIT 1`;
         params = [query];
       }
 
@@ -284,11 +282,11 @@ export class BackupLookupService {
       const raw = result.rows[0] as Record<string, unknown>;
       const normalized: Record<string, string | null> = {};
 
-      for (const key of PATIENT_HISTORY_FIELD_WHITELIST) {
+      for (const key of Object.keys(raw)) {
         normalized[key] = this.stringifyPgValue(raw[key]);
       }
 
-      const fields = pickWhitelistedFields(normalized);
+      const fields = pickAllFields(normalized);
 
       return {
         rowCreatedAt: nullIfEmpty(fields.created),
@@ -309,6 +307,10 @@ export class BackupLookupService {
 
     if (value instanceof Date) {
       return formatHoChiMinh(value);
+    }
+
+    if (typeof value === 'object') {
+      return JSON.stringify(value);
     }
 
     return String(value);
