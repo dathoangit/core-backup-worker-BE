@@ -53,6 +53,15 @@ const SCHEMA_BY_DATABASE: Record<string, string[]> = {
   phat_thuoc: ['phat_thuoc'],
 };
 
+/** Business schemas for an EMR/BADL database (logical dump include filter). */
+export function schemasForEnversDatabase(
+  database: string,
+): string[] | undefined {
+  const schemas = SCHEMA_BY_DATABASE[database];
+
+  return schemas ? [...schemas] : undefined;
+}
+
 async function persistPending(
   backupDir: string,
   database: string,

@@ -1,5 +1,7 @@
 # Phạm vi truy cập dữ liệu & dung lượng nguồn
 
+> Canonical survey quyền/dung lượng **nguồn**. Lịch: [`lich-backup-hien-tai.md`](./lich-backup-hien-tai.md). Đĩa backup (đã mã hoá): [`bao-mat-va-luu-tru.md`](./bao-mat-va-luu-tru.md).
+
 Đo **live** ngày **2026-11-03** (đọc-only) từ tài khoản cấu hình trong `.env.settings`:
 
 | Nhóm | Host | Account |

@@ -1,6 +1,9 @@
 # Hệ thống backup — mô tả tổng quan & hiện trạng
 
-Cập nhật: **2026-10-26 ~10:30 Asia/Ho_Chi_Minh** (full → `error`)  
+> **Lịch sử (snapshot 2026-10-26).** Không dùng làm lịch cron hay config hiện tại.  
+> Canonical: [`luong-he-thong.md`](./luong-he-thong.md) · [`lich-backup-hien-tai.md`](./lich-backup-hien-tai.md) · [`bao-mat-va-luu-tru.md`](./bao-mat-va-luu-tru.md).
+
+Cập nhật lúc ghi: **2026-10-26 ~10:30 Asia/Ho_Chi_Minh** (full → `error`)  
 Repo: `core-backup-worker-BE` · Server: `xp-cntt-server` · Disk backup: `/mnt/5AE4E9F5E4E9D375` (~11 TB)
 
 Tài liệu này gom: kiến trúc, luồng chạy, cấu hình production, **hiện trạng lúc ghi**, và giải thích vì sao countdown ETA trên dashboard trông quá lâu.

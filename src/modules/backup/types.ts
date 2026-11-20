@@ -71,6 +71,11 @@ export interface DatabaseState {
   initialFullDone: boolean;
   profile: BackupProfile;
   updatedAt: string;
+  /**
+   * Per-table high-water marks for snapshot/LIS incremental
+   * (`schema.table` → last keyset value or `"full"`).
+   */
+  tableWatermarks?: Record<string, string>;
 }
 
 export interface ChunkResult {

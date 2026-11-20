@@ -11,12 +11,15 @@ NestJS base API: JWT auth (RS256 + Redis session), role-based access (`StaffRole
 | I need to… | Open first | Deep dive |
 |------------|------------|-----------|
 | Understand the whole backend | This file | [`docs/luong-he-thong.md`](./docs/luong-he-thong.md) |
+| Disk / encryption assumption / volumes | [`docs/bao-mat-va-luu-tru.md`](./docs/bao-mat-va-luu-tru.md) | `docker-compose.yml`, `scripts/deploy-prod.sh` |
+| Current backup schedule | [`docs/lich-backup-hien-tai.md`](./docs/lich-backup-hien-tai.md) | `BackupScheduler` |
+| Deploy / restore / admin API | [`docs/backup-runbook.md`](./docs/backup-runbook.md) | `src/modules/backup/` + `src/modules/settings/` |
 | Auth login / JWT / session / Google / email / reset | [`docs/auth.md`](./docs/auth.md) | `src/modules/auth/` |
 | Roles & protecting endpoints | [`docs/roles.md`](./docs/roles.md) | `src/guards/`, `src/decorators/`, `src/constants/staff-role.ts` |
-| Admin user CRUD APIs | [`docs/admin-users.md`](./docs/admin-users.md) | `src/modules/user/` |
+| Admin user CRUD APIs | [`docs/roles.md`](./docs/roles.md) | `src/modules/user/` |
 | Redis cache / session keys | [`docs/cache.md`](./docs/cache.md) | `src/modules/cache/` |
 | Bootstrap, pipes, filters, health, Swagger | [`docs/platform.md`](./docs/platform.md) | `src/main.ts`, `src/app.module.ts` |
-| HIS/EMR incremental backup | [`docs/backup-runbook.md`](./docs/backup-runbook.md) | `src/modules/backup/` + `src/modules/settings/` |
+| Docs index | [`docs/README.md`](./docs/README.md) | — |
 
 ### Quick path map
 
@@ -77,6 +80,8 @@ Seed admin (migration): username `admin` / password `0123456789` — rotate in p
 | `*` | `/auth/*` | See [`docs/auth.md`](./docs/auth.md) |
 | `*` | `/admin/users` | See [`docs/admin-users.md`](./docs/admin-users.md) |
 | `*` | `/admin/settings` | Backup/source settings in DB (see [`docs/backup-runbook.md`](./docs/backup-runbook.md)) |
-| `*` | `/admin/backup/*` | See [`docs/backup-runbook.md`](./docs/backup-runbook.md) |
+| `*` | `/admin/backup/*` | See [`docs/backup-runbook.md`](./docs/backup-runbook.md) / [`docs/luong-he-thong.md`](./docs/luong-he-thong.md) |
 
-FE counterpart: [`../FE-nextJs/README.md`](../FE-nextJs/README.md).
+Backup data disk assumption: encrypted at rest — [`docs/bao-mat-va-luu-tru.md`](./docs/bao-mat-va-luu-tru.md).
+
+FE counterpart: `../core-backup-worker-FE`.

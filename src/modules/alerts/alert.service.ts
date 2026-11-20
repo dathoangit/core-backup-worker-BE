@@ -5,18 +5,23 @@ import {
   type OnModuleInit,
 } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
+import { InjectRepository } from '@nestjs/typeorm';
 import { type Subscription } from 'rxjs';
+import { LessThan, type Repository } from 'typeorm';
 
 import { BackupConfigService } from '../backup/backup-config.service';
 import { collectBackupDiskUsage } from '../backup/disk-stats.util';
+import { BackupRunEntity } from '../backup/entities/backup-run.entity';
 import { BackupEventsService } from '../backup/events/backup-events.service';
 import { type BackupRunStatusEvent } from '../backup/events/backup-events.types';
+import { BackupRedisService } from '../backup/queue/backup-redis.service';
 import { RedisCacheService } from '../cache/redis-cache.service';
 import { SettingsService } from '../settings/settings.service';
 import { EmailNotifier } from './email.notifier';
 import { TelegramNotifier } from './telegram.notifier';
 
 const DISK_ALERT_REDIS_KEY = 'alerts:disk-low';
+const STUCK_ALERT_KEY_PREFIX = 'alerts:stuck-run:';
 
 @Injectable()
 export class AlertService implements OnModuleInit, OnModuleDestroy {
@@ -33,6 +38,9 @@ export class AlertService implements OnModuleInit, OnModuleDestroy {
     private readonly telegram: TelegramNotifier,
     private readonly email: EmailNotifier,
     private readonly redis: RedisCacheService,
+    private readonly backupRedis: BackupRedisService,
+    @InjectRepository(BackupRunEntity)
+    private readonly runRepo: Repository<BackupRunEntity>,
   ) {}
 
   onModuleInit(): void {
@@ -125,6 +133,83 @@ export class AlertService implements OnModuleInit, OnModuleDestroy {
     } catch (error) {
       this.logger.warn(
         `Disk alert check failed: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+  }
+
+  @Cron('0 */15 * * * *')
+  async checkStuckRuns(): Promise<void> {
+    try {
+      const maxAgeHours = Number.parseFloat(
+        (await this.settings.get('ALERT_STUCK_RUN_HOURS')) ?? '6',
+      );
+      const maxProgressMinutes = Number.parseFloat(
+        (await this.settings.get('ALERT_STUCK_PROGRESS_MINUTES')) ?? '60',
+      );
+      const ageMs = Math.max(1, maxAgeHours) * 60 * 60 * 1000;
+      const progressMs = Math.max(1, maxProgressMinutes) * 60 * 1000;
+      const cutoff = new Date(Date.now() - ageMs);
+
+      const running = await this.runRepo.find({
+        where: {
+          status: 'running',
+          startedAt: LessThan(cutoff),
+        },
+        order: { startedAt: 'ASC' },
+        take: 20,
+      });
+
+      for (const run of running) {
+        const lastProgress = await this.backupRedis.getLastProgress(run.runId);
+        const progressAt = lastProgress?.at
+          ? Date.parse(lastProgress.at)
+          : Number.NaN;
+        const progressStale =
+          !Number.isFinite(progressAt) || Date.now() - progressAt >= progressMs;
+        const ageHours =
+          (Date.now() - run.startedAt.getTime()) / (60 * 60 * 1000);
+
+        if (!progressStale && ageHours < maxAgeHours * 2) {
+          continue;
+        }
+
+        const alertKey = `${STUCK_ALERT_KEY_PREFIX}${run.runId}`;
+        const already = await this.redis.getString(
+          alertKey,
+          'alerts stuck run',
+        );
+
+        if (already === '1') {
+          continue;
+        }
+
+        await this.redis.setString(
+          alertKey,
+          '1',
+          24 * 3600,
+          'alerts stuck run',
+        );
+
+        const text = [
+          '[Backup Worker] Stuck run detected',
+          `runId: ${run.runId}`,
+          `mode: ${run.mode}`,
+          `trigger: ${run.trigger}`,
+          `startedAt: ${run.startedAt.toISOString()}`,
+          `ageHours: ${ageHours.toFixed(1)}`,
+          `lastProgressAt: ${lastProgress?.at ?? 'none'}`,
+          `lastProgress: ${
+            lastProgress?.line ?? lastProgress?.currentDatabase ?? '-'
+          }`,
+        ].join('\n');
+
+        await this.dispatch(text, `[Backup Worker] Stuck run: ${run.runId}`);
+      }
+    } catch (error) {
+      this.logger.warn(
+        `Stuck-run alert check failed: ${
           error instanceof Error ? error.message : String(error)
         }`,
       );

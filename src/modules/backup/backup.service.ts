@@ -1312,6 +1312,8 @@ export class BackupService {
         return;
       }
 
+      const errorSummary = this.summarizeDatabaseErrors(manifest.databases);
+
       if (saved) {
         saved.startedAt = new Date(manifest.startedAt);
         saved.finishedAt = manifest.finishedAt
@@ -1321,7 +1323,7 @@ export class BackupService {
         saved.trigger = trigger;
         saved.mode = manifest.mode ?? 'incremental';
         saved.backupDir = manifest.backupDir;
-        saved.error = null;
+        saved.error = errorSummary;
         saved.archiveStatus = archiveStatus;
         saved = await this.runRepo.save(saved);
         await this.dbRunRepo.delete({ runId: manifest.runId });
@@ -1337,7 +1339,7 @@ export class BackupService {
             trigger,
             mode: manifest.mode ?? 'incremental',
             backupDir: manifest.backupDir,
-            error: null,
+            error: errorSummary,
             archiveStatus,
           }),
         );
@@ -1358,11 +1360,14 @@ export class BackupService {
         status,
         mode: manifest.mode ?? 'incremental',
         trigger,
+        error: errorSummary,
       });
       this.backupEvents?.emitLog({
         runId: manifest.runId,
-        level: status === 'error' ? 'error' : 'info',
-        message: `Run finished with status=${status}`,
+        level: status === 'error' || status === 'partial' ? 'error' : 'info',
+        message: errorSummary
+          ? `Run finished with status=${status}: ${errorSummary}`
+          : `Run finished with status=${status}`,
       });
     } catch (error) {
       this.logger.warn(
@@ -1421,5 +1426,19 @@ export class BackupService {
     }
 
     return 'partial';
+  }
+
+  private summarizeDatabaseErrors(
+    databases: DatabaseRunResult[],
+  ): string | null {
+    const parts = databases
+      .filter((db) => db.status === 'error' && db.error)
+      .map((db) => `${db.database}: ${db.error}`);
+
+    if (parts.length === 0) {
+      return null;
+    }
+
+    return truncateError(parts.join('; '), 1000);
   }
 }

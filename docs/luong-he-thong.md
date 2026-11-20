@@ -1,33 +1,42 @@
 # Luồng hệ thống — Backend
 
-Tài liệu này mô tả backend đang làm gì, một lần backup đi qua đâu, queue BullMQ nằm ở đâu, và cách vận hành. Chi tiết schema HIS nằm ở [`his-database.md`](./his-database.md).
+Cập nhật: **2026-11-20**.
 
-Deploy production là **hai process NestJS** từ cùng image / mã nguồn:
+Backend đang làm gì, một lần backup đi qua đâu, queue BullMQ, API, và vận hành.  
+Lịch cron cụ thể: [`lich-backup-hien-tai.md`](./lich-backup-hien-tai.md).  
+Đĩa / mã hoá: [`bao-mat-va-luu-tru.md`](./bao-mat-va-luu-tru.md).  
+Schema HIS chi tiết: [`his-database.md`](./his-database.md).
+
+## Deploy production
+
+Hai process NestJS, cùng image:
 
 | Service | Entry | Vai trò |
-|---------|-------|---------|
-| `backup-api` | `node dist/main.js` | REST API (`/api/v1/...`), SSE, cron (`ScheduleRegistry`) |
-| `backup-worker` | `node dist/worker.js` | Chỉ consume BullMQ (dump nặng) |
+| --- | --- | --- |
+| `backup-api` | `node dist/main.js` | REST (`/api/v1/...`), SSE, cron (`BackupScheduler`) |
+| `backup-worker` | `node dist/worker.js` | Consume BullMQ (dump nặng), `mem_limit` 4g |
 
-Khi worker OOM hoặc CPU cao, HTTP API vẫn sống. CLI `yarn backup:run` là process thứ ba (không qua Redis).
+Worker OOM/CPU cao không làm chết HTTP API.  
+CLI `yarn backup:run` là process thứ ba (không qua Redis).
 
-Global HTTP prefix: `api/v1`. Liveness `/` và Swagger `/documentation` không có prefix.
+Global HTTP prefix: `api/v1`. Liveness `/` và Swagger `/documentation` **không** có prefix.
 
 ---
 
 ## Hệ thống đang làm gì
 
-Worker kéo dữ liệu từ các database nguồn của bệnh viện ra đĩa backup, theo dõi tiến độ, và cho frontend / màn hình TV đọc trạng thái.
+Worker kéo dữ liệu từ DB nguồn bệnh viện ra đĩa backup (ổ đã mã hoá — xem doc bảo mật), theo dõi tiến độ, cho FE / TV đọc trạng thái.
 
-| Nhóm | Engine | Database đang biết | Cách backup |
-|------|--------|--------------------|-------------|
-| HIS | Postgres, profile `adempiere` | `produce` | Lần đầu (hoặc `mode=full`) dump full. Sau đó chỉ copy phần id mới của bảng append-only, cộng bản vá / xóa của bảng nghiệp vụ. |
-| EMR | Postgres, profile `envers` | `signer`, `file_service`, `vital_signs`, `research_management`, `medical_incident`, `html_editor`, `phat_thuoc` | Nếu có `revinfo` thì incremental theo revision. Không có `revinfo` thì snapshot đè toàn bộ bảng. |
-| LIS | SQL Server, profile `snapshot` | `BloodStorage_XanhPon`, `Labconnect_Card`, `LabconnXP`, `LabInventory_XP` | Mỗi lần chạy export full CSV gzip, chia chunk keyset khi có PK một cột. Cron vẫn gọi `mode=incremental`, nhưng profile LIS bỏ qua incremental. |
-| BADL | Cùng profile Envers | Theo `BADL_*` | Chỉ để trong inventory. Mặc định `unreachable`, không được đưa vào run. |
-| PACS | Chưa có profile | Theo `PACS_*` | Nếu có cấu hình vẫn bị đánh `unconfigured`. Run sẽ bỏ qua. |
+| Nhóm | Engine | Database | Cách backup |
+| --- | --- | --- | --- |
+| HIS | Postgres, `adempiere` | `produce` | Full / lần đầu: dump bảng. Incremental: append-only + CDC patch/xóa theo `ad_changelog` |
+| EMR | Postgres, `envers` | 7 DB (`signer`, `file_service`, `vital_signs`, `research_management`, `medical_incident`, `html_editor`, `phat_thuoc`) | Có `revinfo` → incremental theo revision; không → snapshot đè |
+| LIS | SQL Server, `snapshot` | 4 DB (`LabconnXP`, …) | **Full tuần**: CSV mọi bảng `SELECT` (kể cả archive năm). **Incremental đêm**: delta watermark/PK; bỏ archive `*_20xx` năm cũ |
+| BADL | Envers (inventory) | theo `BADL_*` | Mặc định `unreachable`, không enqueue |
+| PACS | Chưa có profile | theo `PACS_*` | `unconfigured`, bỏ qua |
 
-File ra đĩa là `.csv.gz`. Watermark nằm trong `state/<database>.json`. Lịch sử run nằm trong `backup_runs` / `backup_database_runs`.
+**Nén mặc định:** `.csv.zst` (`BACKUP_COMPRESSION=zstd`). Legacy `.csv.gz` vẫn đọc được.  
+Watermark: `state/<database>.json`. Lịch sử: `backup_runs` / `backup_database_runs`.
 
 ---
 
@@ -43,10 +52,9 @@ HTTP POST /api/v1/admin/backup/runs ──┼── BackupService.triggerRun()
                                       │         │  2. BullMQ queue-incremental | queue-full
                                       │         ▼
                                       │   Worker processors
-                                      │         │
                                       │         ▼
                                       │   BackupService.executeQueuedRun()
-                                      │         │  per-database locks/
+                                      │         │  locks/<database>.lock
                                       │         ▼
                                       └── BackupRunnerService.run()
                                                 │
@@ -55,43 +63,37 @@ CLI yarn backup:run ────────────────────
 
 ---
 
-## BullMQ — hai queue
+## BullMQ
 
 | Queue | Concurrency | Priority | Mode |
-|-------|-------------|----------|------|
+| --- | --- | --- | --- |
 | `queue-incremental` | 2 | 1 (cao) | `incremental` |
 | `queue-full` | 1 | 10 (thấp) | `full` |
 
-| Việc | File |
-|------|------|
-| Tên queue | `src/modules/backup/queue/backup-queue.constants.ts` |
-| Enqueue / cancel / recover | `backup-queue.service.ts` |
-| Processors | `backup-incremental.processor.ts`, `backup-full.processor.ts` |
-| Cancel registry + killers | `backup-cancel.registry.ts` |
-| Redis PubSub (cancel + progress) | `backup-redis.service.ts` |
-
-`jobId` = `runId`. Redis BullMQ dùng `REDIS_BULL_DB` (default 1).
+`jobId` = `runId`. Redis BullMQ: `REDIS_BULL_DB` (default 1).
 
 ### Khóa theo database
 
-Không còn `backup.lock` toàn cục cho queue path. Mỗi database lấy `locks/<database>.lock` trên volume meta. DB đang bị run khác giữ → `status=skipped`, message `locked by run <id>`; các DB khác trong cùng run vẫn chạy.
+Queue path **không** dùng `backup.lock` toàn cục. Mỗi DB: `meta/locks/<database>.lock`.  
+DB đang bị run khác giữ → `status=skipped` (`locked by run <id>`); DB khác trong cùng run vẫn chạy.
 
 ### Recovery
 
-`BackupQueueRecoveryService` chỉ chạy trên **worker** boot: đánh stale `running` (khi Redis không còn job active), clear lock stale, re-enqueue orphan `queued`. API restart **không** đánh fail các run đang chạy trên worker.
+`BackupQueueRecoveryService` trên **worker** boot: stale `running`, clear lock stale, re-enqueue orphan `queued`. Restart API **không** fail các run đang chạy trên worker.
 
 ---
 
 ## Cron hot-reload
 
-`BackupScheduler` đăng ký lúc boot và hỗ trợ `reload()`:
+`BackupScheduler` đăng ký lúc boot và `reload()` khi:
 
-- `POST /api/v1/config` với body `{ settings: { BACKUP_HIS_FULL_CRON: "...", ... } }`
-- `PUT /api/v1/admin/settings/:key` khi key là cron/timezone cũng gọi reload qua `BackupScheduleReloadBus`
+- `POST /api/v1/config` (body settings cron)
+- `PUT /api/v1/admin/settings/:key` với key cron/timezone → `BackupScheduleReloadBus`
 
-Validate cron trước; lỗi → giữ lịch cũ, trả 400. Không cần restart process.
+Validate cron trước; lỗi → giữ lịch cũ, HTTP 400.  
+`BACKUP_SCHEDULE_ENABLED=false` vẫn đăng ký job nhưng không enqueue.
 
-`BACKUP_SCHEDULE_ENABLED=false` vẫn đăng ký cron nhưng không enqueue.
+**Lịch cụ thể hiện tại** → [`lich-backup-hien-tai.md`](./lich-backup-hien-tai.md) (không copy lại ở đây để tránh lệch).
 
 ---
 
@@ -99,29 +101,27 @@ Validate cron trước; lỗi → giữ lịch cũ, trả 400. Không cần rest
 
 `POST /api/v1/admin/backup/runs/:runId/cancel`
 
-| Job state | Việc làm |
-|-----------|----------|
+| Job state | Việc |
+| --- | --- |
 | waiting / delayed / prioritized | `job.remove()`, status `cancelled` |
-| active | Redis `backup:cancel:<runId>` + PubSub → worker abort + native kill |
+| active | Redis `backup:cancel:<runId>` + PubSub → abort + native kill |
 
-Native kill:
+- Postgres: `pg_cancel_backend`, sau 10s `pg_terminate_backend`
+- SQL Server: `request.cancel()`, fallback `KILL <spid>`
 
-- Postgres: `pg_cancel_backend(pid)`, sau 10s nếu còn thì `pg_terminate_backend`
-- SQL Server: `request.cancel()` (TDS), fallback `KILL <spid>`
-
-Runner kiểm tra `AbortSignal` giữa các bảng/chunk. Default `BACKUP_STATEMENT_TIMEOUT_MS=21600000` (6 giờ).
+Default `BACKUP_STATEMENT_TIMEOUT_MS=21600000` (6 giờ).
 
 ---
 
 ## SSE tiến độ
 
 | Endpoint | Auth | Ghi chú |
-|----------|------|---------|
-| `GET /api/v1/runs/:id/stream` | JWT (header hoặc `?access_token=`) | Spec mới; Redis PubSub |
-| `GET /api/v1/admin/backup/stream?runId=` | JWT | Legacy fan-out qua `BackupEventsService` |
+| --- | --- | --- |
+| `GET /api/v1/runs/:id/stream` | JWT (header hoặc `?access_token=`) | Redis PubSub |
+| `GET /api/v1/admin/backup/stream?runId=` | JWT | Legacy |
 | `GET /api/v1/public/backup/stream` | Public | Wallboard, không log chi tiết |
 
-Worker publish (camelCase JSON): `percent`, `rowsProcessed`, `bytesProcessed`, `rowsPerSec`, `bytesPerSec`, `etaSeconds`, `tablesDone`/`tablesTotal`, `dbIndex`/`dbCount`, `startedAt`, `currentDatabase`, `currentTable`, `log` line, `status`. Snapshot cuối ở Redis key `backup:progress:last:<runId>`. Public SSE bridge map sang `run.progress` (`rowsTotal` = cumulative processed, `bytesTotal`, rates, ETA).
+Worker publish: `percent`, `rowsProcessed`, `bytesProcessed`, rates, ETA, bảng/DB hiện tại, `status`. Snapshot: `backup:progress:last:<runId>`.
 
 ---
 
@@ -130,46 +130,43 @@ Worker publish (camelCase JSON): `percent`, `rowsProcessed`, `bytesProcessed`, `
 ### Backup — `/api/v1/admin/backup`
 
 | Method | Path | Việc |
-|--------|------|------|
-| `POST` | `/runs?...` | Enqueue. `202`. |
-| `POST` | `/runs/:runId/cancel` | Hủy (giữ checkpoint). |
-| `POST` | `/runs/:runId/resume` | Chạy tiếp run `cancelled` / `error` / `partial` (enqueue run mới cùng mode/groups). |
-| `GET` | `/queue` | Snapshot BullMQ + DB queued/running. |
-| `POST` | `/queue/cancel-all-queued` | Hủy mọi run `status=queued`. |
-| `GET` | `/runs`, `/runs/:runId` | Lịch sử. |
-| `GET` | `/sources`, `/zones`, `/restore-plan` | Metadata. |
-| `GET` | `/stream?runId=` | SSE admin. |
-
-Worker startup `recoverStaleState`: re-enqueue DB `queued` khi Redis mất job; mark `cancelled` nếu Redis job `failed`/`completed` mà DB vẫn `queued`.
+| --- | --- | --- |
+| `POST` | `/runs?...` | Enqueue (`mode`, `groups`, `databases`). `202` |
+| `POST` | `/runs/:runId/cancel` | Hủy (giữ checkpoint) |
+| `POST` | `/runs/:runId/resume` | Chạy tiếp `cancelled` / `error` / `partial` |
+| `GET` | `/queue` | Snapshot BullMQ + DB |
+| `POST` | `/queue/cancel-all-queued` | Hủy mọi `queued` |
+| `GET` | `/runs`, `/runs/:runId` | Lịch sử |
+| `GET` | `/sources`, `/zones`, `/restore-plan` | Metadata |
+| `GET` | `/lookup?q=&compareLive=` | Tra HSBA `his_patienthistory` trên backup mới nhất |
+| `GET` | `/folders` | Catalog thư mục: ngày giờ, nội dung, khối lượng |
+| `GET` | `/files/tree`, `/files` | Cây / danh sách file (chi tiết) |
+| `POST` | `/files/checksum` | Tính SHA-256 / MD5 một file |
+| `GET` | `/stream?runId=` | SSE admin |
 
 ### Config / runs stream
 
 | Method | Path | Việc |
-|--------|------|------|
-| `POST` | `/api/v1/config` | Cập nhật settings cron + hot-reload. |
-| `GET` | `/api/v1/runs/:id/stream` | SSE tiến độ một run. |
+| --- | --- | --- |
+| `POST` | `/api/v1/config` | Settings + hot-reload schedule |
+| `GET` | `/api/v1/runs/:id/stream` | SSE một run |
 
 ### Public
 
 | Method | Path | Việc |
-|--------|------|------|
-| `GET` | `/api/v1/public/backup/overview` | Wallboard aggregate (xem payload bên dưới). |
-| `GET` | `/api/v1/public/backup/stream` | SSE wallboard (`run.progress` / `run.status`, không log). |
+| --- | --- | --- |
+| `GET` | `/api/v1/public/backup/overview` | Wallboard aggregate |
+| `GET` | `/api/v1/public/backup/stream` | SSE wallboard |
 
-**Overview extras (wallboard):**
-
-- `activeJob` — run `running` + last Redis progress (%, rows, bytes, rates, ETA).
-- `databases[].watermark`, `databases[].lagMinutes` — lag = phút kể từ `lastStartedAt` (backup freshness, không query tip nguồn).
-- `disk.forecast` — `dailyGrowthBytes` (sample 7 ngày tại `state/disk-usage-samples.json`), `compressionRatio` / `compressionSavingsPercent` (ước lượng từ row×180B vs gzip bytes), `estimatedDaysUntilFull`.
-- `schedule` — `enabled`, `nextIncrementalAt`, `nextFullAt`, `nextFullLabel` (cron sớm nhất, TZ `Asia/Ho_Chi_Minh`).
+Overview extras: `activeJob`, `databases[].lagMinutes`, `disk.forecast`, `schedule` (next incr/full, TZ `Asia/Ho_Chi_Minh`).
 
 ### Khác
 
 | Method | Path | Việc |
-|--------|------|------|
-| `GET` | `/` | Liveness (healthcheck Docker). |
-| `GET` | `/api/v1/health` | Process + freshness (có thể 503). |
-| `*` | `/api/v1/auth/*`, `/api/v1/admin/users`, `/api/v1/admin/settings` | Auth / users / settings. |
+| --- | --- | --- |
+| `GET` | `/` | Liveness (Docker healthcheck) |
+| `GET` | `/api/v1/health` | Process + freshness (có thể 503) |
+| `*` | `/api/v1/auth/*`, `/admin/users`, `/admin/settings` | Auth / users / settings |
 
 ---
 
@@ -177,7 +174,7 @@ Worker startup `recoverStaleState`: re-enqueue DB `queued` khi Redis mất job; 
 
 ```yaml
 backup-api:    command node dist/main.js   # port 3000
-backup-worker: command node dist/worker.js # mem_limit 4g, no port
+backup-worker: command node dist/worker.js # mem_limit 4g
 ```
 
 Cả hai mount `backup-storage`. Scripts: `yarn start:prod`, `yarn start:worker`, `yarn dev`, `yarn dev:worker`.
@@ -186,14 +183,15 @@ Cả hai mount `backup-storage`. Scripts: `yarn start:prod`, `yarn start:worker`
 
 ## LIS keyset
 
-Khi bảng có PK/unique một cột phù hợp: lặp `SELECT TOP (@chunk) * WHERE pk > @last ORDER BY pk`, file `schema.table.000001.csv.gz`. Không có khóa → stream full + warn. Chunk size mặc định theo `BACKUP_CHUNK_SIZE` (cap 500000 cho LIS khi cần).
+Bảng có PK/unique một cột: `SELECT TOP (@chunk) * WHERE pk > @last ORDER BY pk` → `schema.table.000001.csv.zst`.  
+Không khóa → stream full + warn. Chunk theo `BACKUP_CHUNK_SIZE` (cap 500000 cho LIS khi cần).
 
 ---
 
 ## Việc chưa làm / lưu ý
 
-- Archive filesystem / S3 vẫn no-op.
+- Archive filesystem / S3 vẫn no-op (`BACKUP_ARCHIVE_TARGET=none`).
 - Profile PACS chưa có.
 - BADL mặc định unreachable.
-- Ba job song song tăng tải DB nguồn — theo dõi giờ cao điểm.
-- `KILL` SQL Server cần quyền `ALTER ANY CONNECTION`; đường chính là `request.cancel()`.
+- `KILL` SQL Server cần `ALTER ANY CONNECTION`; đường chính là `request.cancel()`.
+- Worker **không** encrypt từng file — dựa vào mã hoá đĩa (giả định vận hành).

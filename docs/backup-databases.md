@@ -1,9 +1,14 @@
 # Backup source databases — inventory & behavior
 
-Reference for how this worker sees and backs up PostgreSQL sources, **and how the backup
-pipeline works** (lock, checkpoints, HIS/EMR profiles, retention, restore plan).
-Derived from `src/modules/backup/` (profiles, source registry, schema discovery, runbook).
-Table **counts** are not fixed in code — they are discovered at runtime via `listReadableTables`.
+Cập nhật: **2026-11-20**.
+
+How this worker sees and backs up source databases (lock, checkpoints, profiles,
+retention, restore plan). Derived from `src/modules/backup/`. Table **counts** are
+discovered at runtime via `listReadableTables`.
+
+Canonical ops: [`luong-he-thong.md`](./luong-he-thong.md) · schedule:
+[`lich-backup-hien-tai.md`](./lich-backup-hien-tai.md) · disk:
+[`bao-mat-va-luu-tru.md`](./bao-mat-va-luu-tru.md).
 
 ---
 
@@ -12,32 +17,33 @@ Table **counts** are not fixed in code — they are discovered at runtime via `l
 | Layer | Role | Backed up by this worker? |
 | --- | --- | --- |
 | **App DB** (`DB_*` in `.env`, MySQL/Postgres via TypeORM) | Nest settings, optional backup run history | **No** |
-| **Source DBs** (`HIS_*` / `EMR_*` / `BADL_*` / …) | Hospital systems on secondary hosts | **Yes** (when runnable + profile exists) |
+| **Source DBs** (`HIS_*` / `EMR_*` / `LIS_*` / `BADL_*` / …) | Hospital systems on secondary hosts | **Yes** (when runnable + profile exists) |
 
 Always use **secondary** hosts for source backup (never primary production write path as the intended target).
 
-Default secondary (from `.env.example` / runbook):
+Default secondary (from `.env.example` / settings):
 
 | Group | Host | Port |
 | --- | --- | --- |
 | HIS, EMR | `172.16.16.23` | `5432` |
+| LIS | `192.168.105.2` | `1433` |
 | BADL | `172.16.16.83` | `5432` |
 
 ---
 
 ## 2. Source groups and configured databases
 
-Configured via env / `app_settings` CSV lists: `HIS_DATABASES`, `EMR_DATABASES`, `BADL_DATABASES`, …
+Configured via `app_settings` CSV lists: `HIS_DATABASES`, `EMR_DATABASES`, `LIS_DATABASES`, `BADL_DATABASES`, …
 
 | Group | Default databases | Reachability (code) | Backup profile | Runnable by default? |
 | --- | --- | --- | --- | --- |
 | **HIS** | `produce` | `ready` if host + user + password set | **adempiere** (only if DB name is exactly `produce`) | Yes |
 | **EMR** | `signer`, `file_service`, `vital_signs`, `research_management`, `medical_incident`, `html_editor`, `phat_thuoc` | `ready` if credentials set | **envers** (or **snapshot** fallback) | Yes (7 DBs) |
+| **LIS** | `BloodStorage_XanhPon`, `Labconnect_Card`, `LabconnXP`, `LabInventory_XP` | `ready` if credentials set | **mssql-snapshot** (full tuần + incr watermark) | Yes (4 DBs) |
 | **BADL** | `his` | Forced **`unreachable`** (inventory only) | Would use envers if ever runnable | No |
-| **LIS** | optional | Marked **`unconfigured`** (“profile not implemented”) | None | No |
 | **PACS** | optional | Marked **`unconfigured`** | None | No |
 
-**Practical inventory for a normal StPaul setup:** 1 HIS + 7 EMR = **8 backupable databases** when sources are `ready`.
+**Practical inventory (StPaul):** 1 HIS + 7 EMR + 4 LIS = **12 backupable databases** when sources are `ready`.
 
 HIS databases other than `produce` are **skipped** (`No profile for HIS/<name>`).
 
@@ -121,11 +127,12 @@ Artifacts are split by **source group volume** (not per-DB, not full vs cdc):
 
 | Volume | Env | Contents |
 | --- | --- | --- |
-| **meta** | `BACKUP_VOLUME_META` | `backup.lock`, optional meta `manifest.json` |
+| **meta** | `BACKUP_VOLUME_META` | `locks/<database>.lock`, optional meta `manifest.json` |
 | **his** | `BACKUP_VOLUME_HIS` | HIS `produce` runs/state |
 | **emr** | `BACKUP_VOLUME_EMR` | All EMR DBs runs/state/snapshots |
+| **lis** | `BACKUP_VOLUME_LIS` | LIS SQL Server DBs runs/state |
 
-Relative volume paths join `BACKUP_ROOT` (legacy `BACKUP_DIR` acts as root when `BACKUP_ROOT` unset). Absolute volume paths may point at separate disks.
+Relative volume paths join `BACKUP_ROOT` (legacy `BACKUP_DIR` acts as root when `BACKUP_ROOT` unset). Absolute volume paths may point at separate disks. Production disk is encrypted at rest — see [`bao-mat-va-luu-tru.md`](./bao-mat-va-luu-tru.md).
 
 Local/dev layout (`yarn backup:ensure-volumes`):
 
@@ -133,7 +140,7 @@ Local/dev layout (`yarn backup:ensure-volumes`):
 .backup-dev/                          # BACKUP_ROOT
   volumes/
     meta/
-      backup.lock
+      locks/<database>.lock
     his/
       runs/<runId>/produce/{full,append,cdc}/
       state/produce.json
@@ -141,18 +148,24 @@ Local/dev layout (`yarn backup:ensure-volumes`):
       runs/<runId>/<db>/{full,append,cdc}/
       state/<db>.json
       snapshots/<db>/
+    lis/
+      runs/<runId>/<db>/{full,append}/
+      state/<db>.json
 ```
 
-Production example:
+Production (Docker on Ubuntu):
 
 ```env
-BACKUP_VOLUME_META=C:\backup-meta
-BACKUP_VOLUME_HIS=D:\his-backup
-BACKUP_VOLUME_EMR=E:\emr-backup
+BACKUP_ROOT=/app/backup-storage
+BACKUP_VOLUME_META=meta
+BACKUP_VOLUME_HIS=his
+BACKUP_VOLUME_EMR=emr
+BACKUP_VOLUME_LIS=lis
 BACKUP_DEV_ROW_LIMIT=0
+BACKUP_COMPRESSION=zstd
 ```
 
-Format: PostgreSQL `COPY (SELECT …) TO STDOUT` → **CSV gzip** with header (`copy-writer.ts`).
+Format: stream → **CSV zstd** (default) with header (`compressed-writer.ts` / `copy-writer.ts`). Legacy `.csv.gz` still readable.
 
 ### Full (weekly / first run / `--full`)
 
@@ -164,8 +177,8 @@ Format: PostgreSQL `COPY (SELECT …) TO STDOUT` → **CSV gzip** with header (`
 
 - **Does not** re-dump entire patient/business tables
 - **HIS:** new `append/` for append-only ID ranges; **`cdc/`** for rows touched in `ad_changelog`:
-  - Deletes → `deletes_*.csv.gz` (`table_name`, `record_id` only)
-  - Inserts/updates → `patch_*.csv.gz` = **`SELECT *` of current row** for that PK (guessed as `{tablename}_id`)
+  - Deletes → `deletes_*.csv.zst` (`table_name`, `record_id` only)
+  - Inserts/updates → `patch_*.csv.zst` = **`SELECT *` of current row** for that PK (guessed as `{tablename}_id`)
 - **EMR Envers:** `append/` for `revinfo` / `*_aud` by `rev`; `cdc/patch_*` = current base row for changed ids; deletes by id from `revtype = 2`
 
 ### Example: patient A date of birth changed after Sunday full
@@ -174,7 +187,7 @@ Format: PostgreSQL `COPY (SELECT …) TO STDOUT` → **CSV gzip** with header (`
 | --- | --- |
 | Live DB | `UPDATE` same row; new `ad_changelog` entries |
 | Sunday `full/` | Still has old DOB for that row |
-| Monday incremental `cdc/patch_*.csv.gz` | Only changed record ids; **full current row** (all columns), not column-diff |
+| Nightly incremental `cdc/patch_*.csv.zst` | Only changed record ids; **full current row** (all columns), not column-diff |
 | Unchanged patients | Not present in that incremental run |
 
 Restoring “state after Monday” = apply Sunday `full/` then later `append/` + `cdc/` patches in order.
@@ -256,22 +269,23 @@ Shared options (`BackupRunOptions`):
 
 ```text
 trigger
-  → acquire backup.lock (PID file); if held → abort, do NOT move watermark
-  → create runId (ISO timestamp)
+  → enqueue BullMQ (or CLI runOnce)
+  → create runId
   → SourceRegistry.getRunnableSources()  (reachability === ready)
   → filter by sourceGroups / databases
   → BackupRunnerService.run(config, runId)
        for each source × database:
-         connect pg.Client → SET application_name / timezone
+         acquire locks/<database>.lock (skip DB if held by other run)
+         connect → SET application_name / timezone
          route profile → database result (ok | error | skipped)
          upsert into runs/<runId>/manifest.json
+         release per-DB lock
   → optional archive publish (noop today)
   → persist history to app DB if BACKUP_HISTORY_ENABLED
   → RetentionService.applyRetention
-  → release lock
 ```
 
-**Lock:** `meta/backup.lock` contains the holding PID. Stale locks (dead PID) are replaced. Overlap = fail closed (no checkpoint advance).
+**Lock:** `meta/locks/<database>.lock` (per DB). Stale locks (dead PID) are replaced. Overlap on the same DB = fail closed for that DB (no checkpoint advance); other DBs in the run continue.
 
 ### 9.3 Profile routing (`BackupRunnerService`)
 
@@ -279,6 +293,7 @@ trigger
 | --- | --- |
 | `HIS` + database `produce` | `backupAdempiereDatabase` |
 | `EMR` or `BADL` | `backupEnversDatabase` |
+| `LIS` | `backupMssqlSnapshot` |
 | Anything else | `skipped` — `No profile for GROUP/db` |
 
 ### 9.4 Shared checkpoint model (`state/<database>.json`)
@@ -302,10 +317,11 @@ Watermarks are **monotonic IDs**, not wall-clock finish time.
 
 ID window for incremental data: half-open **`(savedWatermark, captured]`** via `buildIdRange` / `splitIdRange` (`engine/checkpoint.ts`). Chunk size default `BACKUP_CHUNK_SIZE` (1_000_000).
 
-### 9.5 Artifact writer (`copy-writer.ts`)
+### 9.5 Artifact writer (`copy-writer.ts` / `compressed-writer.ts`)
 
-- `COPY (SELECT …) TO STDOUT WITH (FORMAT csv, HEADER true, ENCODING 'UTF8')`
-- Stream → gzip → `*.csv.gz` (atomic rename from `.partial`)
+- `COPY (SELECT …) TO STDOUT WITH (FORMAT csv, HEADER true, ENCODING 'UTF8')` (Postgres) or TDS stream (MSSQL)
+- Stream → **zstd** (default) → `*.csv.zst` (atomic rename from `.partial`; optional verify)
+- `BACKUP_COMPRESSION=gzip` still supported → `*.csv.gz`
 - If `BACKUP_DEV_ROW_LIMIT > 0`: wrap SELECT as `SELECT * FROM (…) LIMIT N` (local sample only)
 
 ### 9.6 HIS logic — Adempiere (`produce`)
@@ -315,7 +331,7 @@ ID window for incremental data: half-open **`(savedWatermark, captured]`** via `
 **Full / first baseline:**
 
 1. List readable tables in schema `adempiere`.
-2. For every table **except** append-only set → `full/<schema>.<table>.csv.gz` (`SELECT *`).
+2. For every table **except** append-only set → `full/<schema>.<table>.csv.zst` (`SELECT *`).
 3. For append-only tables → `append/` by ID from `0` to captured tip (chunked).
 
 **Incremental (after baseline):**
@@ -323,14 +339,14 @@ ID window for incremental data: half-open **`(savedWatermark, captured]`** via `
 1. Append-only tables: copy rows with id in `(watermark, captured]` → `append/`.
 2. **CDC** from `ad_changelog` in that same id window:
    - Group by `(tablename, record_id)`.
-   - If any delete event → write `cdc/deletes_*.csv.gz` (`table_name`, `record_id` only — **no row payload**).
-   - Else → `SELECT * FROM table WHERE {table}_id IN (…)` → `cdc/patch_*.csv.gz` (**full current row**, not column diff).
+   - If any delete event → write `cdc/deletes_*.csv.zst` (`table_name`, `record_id` only — **no row payload**).
+   - Else → `SELECT * FROM table WHERE {table}_id IN (…)` → `cdc/patch_*.csv.zst` (**full current row**, not column diff).
    - Tables without guessed PK `{tablename}_id` are skipped for patches.
 
 **Patient DOB example (conceptual):**
 
 1. Live DB: `UPDATE` patient row; new `ad_changelog` rows.
-2. Incremental finds `record_id` in changelog → dumps **entire current patient row** into `cdc/patch_…csv.gz`.
+2. Incremental finds `record_id` in changelog → dumps **entire current patient row** into `cdc/patch_…csv.zst`.
 3. Other patients unchanged → not in that incremental artifact.
 4. Reconstruct “after change” = Sunday `full/` + apply Monday patches.
 
@@ -372,7 +388,7 @@ After each successful orchestrated run:
 
 `GET /admin/backup/restore-plan?database=`
 
-- Lists `.csv.gz` under `snapshots/` then each successful run’s `full` → `append` → `cdc`.
+- Lists `.csv.zst` / legacy `.csv.gz` under `snapshots/` then each successful run’s `full` → `append` → `cdc`.
 - Notes explicitly: **does not execute restore**.
 - Manual intent: apply full, then append by watermark, then CDC patches/deletes.
 
@@ -403,7 +419,7 @@ After each successful orchestrated run:
    state/*.json checkpoints (pending → commit watermark)
            │
            ▼
-   runs/<runId>/<db>/{full,append,cdc}/*.csv.gz
+   runs/<runId>/<db>/{full,append,cdc,logical}/*.csv.zst
            │
            ▼
    retention (keep newest full chain) + optional history
@@ -421,11 +437,13 @@ After each successful orchestrated run:
 | Runner / profile routing | `src/modules/backup/engine/backup-runner.service.ts` |
 | HIS profile | `src/modules/backup/engine/profiles/adempiere.profile.ts` |
 | EMR profile | `src/modules/backup/engine/profiles/envers.profile.ts` |
+| LIS profile | `src/modules/backup/engine/profiles/mssql-snapshot.profile.ts` |
 | Table discovery | `src/modules/backup/engine/schema.ts` |
-| CSV COPY | `src/modules/backup/engine/copy-writer.ts` |
+| CSV COPY / compression | `src/modules/backup/engine/copy-writer.ts`, `compressed-writer.ts` |
 | Checkpoint / watermark | `src/modules/backup/engine/state.ts`, `checkpoint.ts` |
 | Lock | `src/modules/backup/engine/lock.ts` |
 | Manifest | `src/modules/backup/engine/manifest.ts` |
+| Folder catalog | `src/modules/backup/files/backup-files.service.ts` |
 | Retention / restore plan | `src/modules/backup/zones/retention.service.ts`, `restore-plan.service.ts` |
 | Incremental schedules | `src/modules/backup/incremental-schedule.ts`, `backup.scheduler.ts` |
 | Ops runbook | `docs/backup-runbook.md` |
@@ -439,15 +457,18 @@ Source groups
 ├── HIS  → produce (Postgres)
 │            └── schema adempiere → N tables (discovered)
 │                 watermark: ad_changelog_id
-│                 full/ + append/ + cdc/
+│                 full/ + append/ + cdc/ + logical/
 ├── EMR  → signer | file_service | vital_signs | …
 │            └── one schema each (see §3) → M tables (discovered)
 │                 watermark: rev (Envers) or snapshot timestamp
-│                 full|snapshots/ + append/ + cdc/
+│                 full|snapshots/ + append/ + cdc/ + logical/
+├── LIS  → LabconnXP | LabInventory_XP | BloodStorage_XanhPon | Labconnect_Card
+│            └── mssql-snapshot (full tuần + incr watermark)
+│                 full/ + append/
 ├── BADL → his (inventory, unreachable)
-└── LIS / PACS → unconfigured
+└── PACS → unconfigured
 
-Run path: trigger → lock → filter DBs → profile → COPY csv.gz → commit watermark → retention
+Run path: trigger → per-DB lock → filter DBs → profile → COPY csv.zst → commit watermark → retention
 ```
 
-*Last updated from repository analysis of `core-backup-worker-BE` backup module (inventory + implemented backup logic).*
+*Last updated 2026-11-20 from `core-backup-worker-BE` backup module.*

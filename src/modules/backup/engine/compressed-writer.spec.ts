@@ -9,6 +9,7 @@ import {
   compressedCsvExt,
   setDefaultCompressionSettings,
   writeStreamToCompressedFile,
+  zstdVerifyAbsoluteTimeoutMs,
 } from './compressed-writer';
 
 describe('compressed-writer', () => {
@@ -31,6 +32,21 @@ describe('compressed-writer', () => {
   it('exposes .csv.zst extension for zstd codec', () => {
     expect(compressedCsvExt('zstd')).toBe('.csv.zst');
     expect(compressedCsvExt('gzip')).toBe('.csv.gz');
+  });
+
+  it('scales zstd-verify absolute timeout by archive size', () => {
+    const thirtyMin = 30 * 60 * 1000;
+    const sixHours = 6 * 60 * 60 * 1000;
+
+    expect(zstdVerifyAbsoluteTimeoutMs(0)).toBe(thirtyMin);
+    expect(zstdVerifyAbsoluteTimeoutMs(100)).toBe(thirtyMin);
+    // 20 GiB @ 5 MiB/s ≈ 4096s → still under 6h, above 30m
+    expect(zstdVerifyAbsoluteTimeoutMs(20 * 1024 * 1024 * 1024)).toBe(
+      Math.ceil((20 * 1024 * 1024 * 1024) / (5 * 1024 * 1024)) * 1000,
+    );
+    expect(zstdVerifyAbsoluteTimeoutMs(200 * 1024 * 1024 * 1024)).toBe(
+      sixHours,
+    );
   });
 
   it('writes a valid zstd file with atomic rename', async () => {

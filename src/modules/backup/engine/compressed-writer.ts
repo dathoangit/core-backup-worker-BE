@@ -95,16 +95,41 @@ function minimalEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
   };
 }
 
+export type SpawnStdoutMode = 'consume' | 'ignore';
+
+export interface SpawnIsolatedOptions {
+  /**
+   * `consume` — caller reads stdout (pipe).
+   * `ignore` — discard stdout so a large listing cannot fill the pipe and hang.
+   */
+  stdout?: SpawnStdoutMode;
+  /** Close stdin immediately when the child does not need it. */
+  closeStdin?: boolean;
+}
+
 export function spawnIsolated(
   command: string,
   args: string[],
   extraEnv: Record<string, string> = {},
+  options?: SpawnIsolatedOptions,
 ): ChildProcess {
+  const stdoutMode = options?.stdout ?? 'consume';
+  const closeStdin =
+    options?.closeStdin ?? (stdoutMode === 'ignore' ? true : false);
+
   const proc = spawn(command, args, {
-    stdio: ['pipe', 'pipe', 'pipe'],
+    stdio: ['pipe', stdoutMode === 'ignore' ? 'ignore' : 'pipe', 'pipe'],
     shell: false,
     env: minimalEnv(extraEnv),
   });
+
+  if (closeStdin) {
+    try {
+      proc.stdin?.end();
+    } catch {
+      // ignore
+    }
+  }
 
   activeChildren.add(proc);
   proc.once('close', () => {
@@ -114,17 +139,129 @@ export function spawnIsolated(
   return proc;
 }
 
+export interface WaitForProcessOptions {
+  /** Kill if no stderr / watchPath growth for this long. */
+  idleTimeoutMs?: number;
+  /** Kill if the process exceeds this wall time. */
+  absoluteTimeoutMs?: number;
+  /** Directory or file whose size growth resets the idle timer. */
+  watchPath?: string;
+}
+
+function pathFootprint(target: string): number {
+  try {
+    const stat = fs.statSync(target);
+
+    if (!stat.isDirectory()) {
+      return stat.size;
+    }
+
+    let total = 0;
+    const stack = [target];
+
+    while (stack.length > 0) {
+      const current = stack.pop()!;
+      let entries: fs.Dirent[];
+
+      try {
+        entries = fs.readdirSync(current, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+
+      for (const entry of entries) {
+        const full = path.join(current, entry.name);
+
+        if (entry.isDirectory()) {
+          stack.push(full);
+        } else if (entry.isFile()) {
+          try {
+            total += fs.statSync(full).size;
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+
+    return total;
+  } catch {
+    return -1;
+  }
+}
+
 export function waitForProcess(
   proc: ChildProcess,
   name: string,
   allowedExitCodes: number[] = [0],
+  options?: WaitForProcessOptions,
 ): Promise<void> {
   const maxStderrBytes = 16 * 1024;
+  const idleTimeoutMs = options?.idleTimeoutMs;
+  const absoluteTimeoutMs = options?.absoluteTimeoutMs;
+  const watchPath = options?.watchPath;
 
   return new Promise((resolve, reject) => {
     let stderrText = '';
+    let settled = false;
+    let lastActivityAt = Date.now();
+    let lastFootprint = watchPath ? pathFootprint(watchPath) : -1;
+    let idleTimer: NodeJS.Timeout | null = null;
+    let absoluteTimer: NodeJS.Timeout | null = null;
+    let watchTimer: NodeJS.Timeout | null = null;
+
+    const touchActivity = (): void => {
+      lastActivityAt = Date.now();
+    };
+
+    const cleanupTimers = (): void => {
+      if (idleTimer) {
+        clearInterval(idleTimer);
+        idleTimer = null;
+      }
+
+      if (absoluteTimer) {
+        clearTimeout(absoluteTimer);
+        absoluteTimer = null;
+      }
+
+      if (watchTimer) {
+        clearInterval(watchTimer);
+        watchTimer = null;
+      }
+    };
+
+    const fail = (error: Error): void => {
+      if (settled) {
+        return;
+      }
+
+      settled = true;
+      cleanupTimers();
+
+      if (proc.exitCode === null && !proc.killed) {
+        try {
+          proc.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+      }
+
+      reject(error);
+    };
+
+    const succeed = (): void => {
+      if (settled) {
+        return;
+      }
+
+      settled = true;
+      cleanupTimers();
+      resolve();
+    };
 
     proc.stderr?.on('data', (chunk: Buffer | string) => {
+      touchActivity();
       stderrText += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
 
       if (stderrText.length > maxStderrBytes) {
@@ -133,30 +270,131 @@ export function waitForProcess(
     });
 
     proc.once('error', (err) => {
-      reject(new Error(`Cannot start process [${name}]: ${err.message}`));
+      fail(new Error(`Cannot start process [${name}]: ${err.message}`));
     });
 
     proc.once('close', (code, signal) => {
+      if (settled) {
+        return;
+      }
+
       const trimmed = stderrText.trim();
 
       if (code !== null && allowedExitCodes.includes(code)) {
-        resolve();
+        succeed();
 
         return;
       }
 
-      reject(
+      fail(
         new Error(
           `Process [${name}] failed (exit code: ${code}, signal: ${signal}). ${trimmed}`,
         ),
       );
     });
+
+    if (watchPath && idleTimeoutMs && idleTimeoutMs > 0) {
+      watchTimer = setInterval(() => {
+        const footprint = pathFootprint(watchPath);
+
+        if (footprint > lastFootprint) {
+          lastFootprint = footprint;
+          touchActivity();
+        }
+      }, 30_000);
+      watchTimer.unref?.();
+    }
+
+    if (idleTimeoutMs && idleTimeoutMs > 0) {
+      idleTimer = setInterval(
+        () => {
+          if (Date.now() - lastActivityAt >= idleTimeoutMs) {
+            fail(
+              new Error(
+                `Process [${name}] idle for ${idleTimeoutMs}ms (no stderr/output growth); killed`,
+              ),
+            );
+          }
+        },
+        Math.min(30_000, Math.max(5000, Math.floor(idleTimeoutMs / 6))),
+      );
+      idleTimer.unref?.();
+    }
+
+    if (absoluteTimeoutMs && absoluteTimeoutMs > 0) {
+      absoluteTimer = setTimeout(() => {
+        fail(
+          new Error(
+            `Process [${name}] exceeded absolute timeout ${absoluteTimeoutMs}ms; killed`,
+          ),
+        );
+      }, absoluteTimeoutMs);
+      absoluteTimer.unref?.();
+    }
   });
 }
 
+/** Floor/ceiling for per-archive `zstd -t` wall time on cold storage. */
+const ZSTD_VERIFY_MIN_MS = 30 * 60 * 1000;
+const ZSTD_VERIFY_MAX_MS = 6 * 60 * 60 * 1000;
+/** Conservative sustained throughput assumption for `zstd -t` on large dumps. */
+const ZSTD_VERIFY_BYTES_PER_SEC = 5 * 1024 * 1024;
+
+/**
+ * Absolute timeout for verifying one zstd archive, scaled by on-disk size.
+ * Fixed 15m caps kill large HIS dumps mid-verify after multi-hour pg_dump.
+ */
+export function zstdVerifyAbsoluteTimeoutMs(sizeBytes: number): number {
+  const safeSize = Number.isFinite(sizeBytes) && sizeBytes > 0 ? sizeBytes : 0;
+  const sizedMs = Math.ceil(safeSize / ZSTD_VERIFY_BYTES_PER_SEC) * 1000;
+
+  return Math.min(ZSTD_VERIFY_MAX_MS, Math.max(ZSTD_VERIFY_MIN_MS, sizedMs));
+}
+
 async function verifyZstdArchive(filePath: string): Promise<void> {
-  const verifyProc = spawnIsolated('zstd', ['-t', '-q', filePath]);
-  await waitForProcess(verifyProc, 'zstd-verify', [0]);
+  let sizeBytes = 0;
+
+  try {
+    sizeBytes = fs.statSync(filePath).size;
+  } catch {
+    sizeBytes = 0;
+  }
+
+  const verifyProc = spawnIsolated(
+    'zstd',
+    ['-t', '-q', filePath],
+    {},
+    { stdout: 'ignore' },
+  );
+  await waitForProcess(verifyProc, 'zstd-verify', [0], {
+    absoluteTimeoutMs: zstdVerifyAbsoluteTimeoutMs(sizeBytes),
+  });
+}
+
+/** Verify every `*.dat.zst` (and plain `*.zst`) under a pg_dump -Fd directory. */
+export async function verifyZstdTree(dir: string): Promise<void> {
+  const stack = [dir];
+
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    let entries: fs.Dirent[];
+
+    try {
+      entries = fs.readdirSync(current, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+
+    for (const entry of entries) {
+      const full = path.join(current, entry.name);
+
+      if (entry.isDirectory()) {
+        stack.push(full);
+      } else if (entry.isFile() && entry.name.endsWith('.zst')) {
+        await verifyZstdArchive(full);
+      }
+    }
+  }
 }
 
 export interface WriteCompressedOptions {

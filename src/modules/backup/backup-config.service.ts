@@ -103,9 +103,9 @@ export class BackupConfigService {
         (await this.read('BACKUP_EMR_INCREMENTAL_CRON')) ?? globalIncremental,
       lisIncrementalCron:
         (await this.read('BACKUP_LIS_INCREMENTAL_CRON')) ?? globalIncremental,
-      hisFullCron: (await this.read('BACKUP_HIS_FULL_CRON')) ?? '0 22 * * 5',
+      hisFullCron: (await this.read('BACKUP_HIS_FULL_CRON')) ?? '0 19 * * 5',
       emrFullCron: (await this.read('BACKUP_EMR_FULL_CRON')) ?? '0 22 * * 6',
-      lisFullCron: (await this.read('BACKUP_LIS_FULL_CRON')) ?? '0 21 * * 0',
+      lisFullCron: (await this.read('BACKUP_LIS_FULL_CRON')) ?? '0 14 * * 0',
       timezone: (await this.read('BACKUP_TIMEZONE')) ?? 'Asia/Ho_Chi_Minh',
       historyEnabled: await this.truthy('BACKUP_HISTORY_ENABLED', true),
       retentionDays: await this.optionalInt('BACKUP_RETENTION_DAYS', 30),
@@ -122,9 +122,9 @@ export class BackupConfigService {
       minFreeBytes:
         (await this.optionalInt('BACKUP_MIN_FREE_GB', 50)) * 1024 ** 3,
       hisLogicalCron:
-        (await this.read('BACKUP_HIS_LOGICAL_CRON')) ?? '30 23 * * 6',
+        (await this.read('BACKUP_HIS_LOGICAL_CRON')) ?? '0 2 * * 0',
       emrLogicalCron:
-        (await this.read('BACKUP_EMR_LOGICAL_CRON')) ?? '0 1 * * 0',
+        (await this.read('BACKUP_EMR_LOGICAL_CRON')) ?? '0 6 * * 0',
       logicalJobs: await this.optionalInt('BACKUP_LOGICAL_JOBS', 4),
       logicalExcludeTableData: this.splitCsv(
         (await this.read('BACKUP_LOGICAL_EXCLUDE_TABLE_DATA')) ??
@@ -196,11 +196,11 @@ export class BackupConfigService {
         this.configService.get<string>('BACKUP_LIS_INCREMENTAL_CRON') ??
         globalIncremental,
       hisFullCron:
-        this.configService.get<string>('BACKUP_HIS_FULL_CRON') ?? '0 22 * * 5',
+        this.configService.get<string>('BACKUP_HIS_FULL_CRON') ?? '0 19 * * 5',
       emrFullCron:
         this.configService.get<string>('BACKUP_EMR_FULL_CRON') ?? '0 22 * * 6',
       lisFullCron:
-        this.configService.get<string>('BACKUP_LIS_FULL_CRON') ?? '0 21 * * 0',
+        this.configService.get<string>('BACKUP_LIS_FULL_CRON') ?? '0 14 * * 0',
       timezone:
         this.configService.get<string>('BACKUP_TIMEZONE') ?? 'Asia/Ho_Chi_Minh',
       historyEnabled: !['0', 'false', 'no', 'off'].includes(
@@ -248,10 +248,10 @@ export class BackupConfigService {
         1024 ** 3,
       hisLogicalCron:
         this.configService.get<string>('BACKUP_HIS_LOGICAL_CRON') ??
-        '30 23 * * 6',
+        '0 2 * * 0',
       emrLogicalCron:
         this.configService.get<string>('BACKUP_EMR_LOGICAL_CRON') ??
-        '0 1 * * 0',
+        '0 6 * * 0',
       logicalJobs:
         Number.parseInt(
           this.configService.get<string>('BACKUP_LOGICAL_JOBS') ?? '4',

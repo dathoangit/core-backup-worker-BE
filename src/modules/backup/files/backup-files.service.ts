@@ -7,10 +7,17 @@ import { BackupConfigService } from '../backup-config.service';
 import { hashFile } from '../engine/copy-writer';
 import { type RunManifest } from '../types';
 import { PrimaryZoneService } from '../zones/primary-zone.service';
+import {
+  aggregateBackupFolders,
+  type BackupFileKind,
+  type BackupFolderChunkInput,
+  type BackupFolderEntry,
+  kindFromPath,
+} from './backup-files.util';
+
+export type { BackupFileKind, BackupFolderEntry } from './backup-files.util';
 
 const TZ = 'Asia/Ho_Chi_Minh';
-
-export type BackupFileKind = 'full' | 'append' | 'cdc' | 'snapshot' | 'logical';
 
 export interface BackupFileEntry {
   relativePath: string;
@@ -124,6 +131,63 @@ export class BackupFilesService {
     });
   }
 
+  async listFolders(): Promise<BackupFolderEntry[]> {
+    const settings = await this.backupConfig.getSettings();
+    const volumeRoots = [
+      settings.backupDir,
+      settings.volumeDirs.HIS,
+      settings.volumeDirs.EMR,
+      settings.volumeDirs.LIS,
+    ];
+    const runIds = await this.primaryZone.listRunIds();
+    const chunks: BackupFolderChunkInput[] = [];
+
+    for (const runId of runIds) {
+      const manifest = (await this.primaryZone.readManifest(
+        runId,
+      )) as RunManifest | null;
+
+      if (!manifest) {
+        continue;
+      }
+
+      for (const db of manifest.databases ?? []) {
+        for (const chunk of db.chunks ?? []) {
+          const absolutePath = chunk.file;
+
+          if (!absolutePath || !fs.existsSync(absolutePath)) {
+            continue;
+          }
+
+          let sizeBytes = chunk.bytes;
+
+          try {
+            sizeBytes = fs.statSync(absolutePath).size;
+          } catch {
+            // keep chunk metadata
+          }
+
+          const folderAbsolute = path.dirname(absolutePath);
+
+          chunks.push({
+            runId,
+            startedAt: manifest.startedAt,
+            finishedAt: manifest.finishedAt ?? null,
+            sourceGroup: db.group,
+            database: db.database,
+            kind: kindFromPath(absolutePath),
+            folder: this.toRelativePath(folderAbsolute, volumeRoots),
+            chunkKey: chunk.key,
+            sizeBytes,
+            rowCount: Math.max(chunk.rowCount, 0),
+          });
+        }
+      }
+    }
+
+    return aggregateBackupFolders(chunks);
+  }
+
   async computeChecksum(relativePath: string): Promise<{
     relativePath: string;
     sha256: string;
@@ -206,7 +270,7 @@ export class BackupFilesService {
             runId,
             database: db.database,
             sourceGroup: db.group,
-            kind: this.kindFromPath(absolutePath),
+            kind: kindFromPath(absolutePath),
             sizeBytes,
             rowCount: Math.max(chunk.rowCount, 0),
             sha256: chunk.sha256 ?? null,
@@ -275,28 +339,6 @@ export class BackupFilesService {
     }
 
     return path.basename(resolved);
-  }
-
-  private kindFromPath(filePath: string): BackupFileKind {
-    const normalized = filePath.replaceAll('\\', '/');
-
-    if (normalized.includes('/snapshots/')) {
-      return 'snapshot';
-    }
-
-    if (normalized.includes('/logical/')) {
-      return 'logical';
-    }
-
-    if (normalized.includes('/append/')) {
-      return 'append';
-    }
-
-    if (normalized.includes('/cdc/')) {
-      return 'cdc';
-    }
-
-    return 'full';
   }
 
   private toDateKey(iso: string): string {

@@ -11,6 +11,7 @@ import { BackupDatabaseRunEntity } from './entities/backup-database-run.entity';
 import { BackupRunEntity } from './entities/backup-run.entity';
 import { BackupEventsService } from './events/backup-events.service';
 import { BackupFilesService } from './files/backup-files.service';
+import { BackupLookupService } from './lookup/backup-lookup.service';
 import { BackupProgressPublisher } from './progress/backup-progress.publisher';
 import { BackupCancelRegistry } from './queue/backup-cancel.registry';
 import { BackupQueueModule } from './queue/backup-queue.module';
@@ -44,6 +45,7 @@ import { RetentionService } from './zones/retention.service';
     BackupEventsService,
     BackupProgressPublisher,
     BackupFilesService,
+    BackupLookupService,
     BackupService,
     BackupQueueService,
     NoopArchiveTarget,
@@ -65,6 +67,7 @@ import { RetentionService } from './zones/retention.service';
     BackupEventsService,
     BackupProgressPublisher,
     BackupFilesService,
+    BackupLookupService,
     BackupService,
     BackupQueueService,
     ARCHIVE_TARGET,

@@ -29,6 +29,11 @@ import {
   persistPendingForMode,
   saveState,
 } from '../state';
+import {
+  isLisArchiveTable,
+  isMssqlPermissionError,
+  qualifiedTableName,
+} from './lis-table-classify';
 
 const DEFAULT_LIS_CHUNK_ROWS = 500_000;
 
@@ -71,26 +76,90 @@ function persistPending(
   return persistPendingForMode(backupDir, database, state, pending, mode);
 }
 
-async function listUserTables(
+function setTableWatermark(
+  state: DatabaseState,
+  qualified: string,
+  value: string,
+): DatabaseState {
+  return {
+    ...state,
+    tableWatermarks: {
+      ...state.tableWatermarks,
+      [qualified]: value,
+    },
+  };
+}
+
+function sqlLiteral(value: unknown): string {
+  if (value === null || value === undefined) {
+    return 'NULL';
+  }
+
+  if (typeof value === 'number' || typeof value === 'bigint') {
+    return String(value);
+  }
+
+  if (value instanceof Date) {
+    return `'${value.toISOString()}'`;
+  }
+
+  if (typeof value === 'boolean') {
+    return value ? '1' : '0';
+  }
+
+  const text = String(value).replaceAll("'", "''");
+
+  return `N'${text}'`;
+}
+
+/** User tables the connected login can SELECT (fail-closed on missing GRANT). */
+export async function listReadableMssqlTables(
   pool: sql.ConnectionPool,
-): Promise<Array<{ schema: string; table: string }>> {
+): Promise<{
+  tables: Array<{ schema: string; table: string }>;
+  skipped: SkippedTable[];
+}> {
   const result = await pool.request().query(`
-    SELECT s.name AS schema_name, t.name AS table_name
+    SELECT
+      s.name AS schema_name,
+      t.name AS table_name,
+      CASE
+        WHEN HAS_PERMS_BY_NAME(
+          QUOTENAME(s.name) + N'.' + QUOTENAME(t.name),
+          N'OBJECT',
+          N'SELECT'
+        ) = 1 THEN 1
+        ELSE 0
+      END AS can_select
     FROM sys.tables AS t
     INNER JOIN sys.schemas AS s ON t.schema_id = s.schema_id
     WHERE t.is_ms_shipped = 0
     ORDER BY s.name, t.name
   `);
 
-  return result.recordset.map(
-    (row: { schema_name: string; table_name: string }) => ({
-      schema: row.schema_name,
-      table: row.table_name,
-    }),
-  );
+  const tables: Array<{ schema: string; table: string }> = [];
+  const skipped: SkippedTable[] = [];
+
+  for (const row of result.recordset as Array<{
+    schema_name: string;
+    table_name: string;
+    can_select: number;
+  }>) {
+    if (Number(row.can_select) === 1) {
+      tables.push({ schema: row.schema_name, table: row.table_name });
+    } else {
+      skipped.push({
+        schema: row.schema_name,
+        table: row.table_name,
+        reason: 'no SELECT privilege',
+      });
+    }
+  }
+
+  return { tables, skipped };
 }
 
-/** Single-column clustered PK / unique index suitable for keyset pagination. */
+/** Single-column unique index suitable for keyset pagination. */
 async function findKeysetColumn(
   pool: sql.ConnectionPool,
   schema: string,
@@ -132,6 +201,29 @@ async function findKeysetColumn(
   const name = result.recordset[0]?.column_name;
 
   return typeof name === 'string' && name.length > 0 ? name : null;
+}
+
+async function queryMaxKey(
+  pool: sql.ConnectionPool,
+  schema: string,
+  table: string,
+  keyColumn: string,
+): Promise<string | null> {
+  const result = await pool.request().query(`
+    SELECT MAX(${quoteIdent(keyColumn)}) AS max_key
+    FROM ${quoteIdent(schema)}.${quoteIdent(table)}
+  `);
+  const value = result.recordset[0]?.max_key;
+
+  if (value === null || value === undefined) {
+    return null;
+  }
+
+  if (value instanceof Date) {
+    return value.toISOString();
+  }
+
+  return String(value);
 }
 
 interface StreamExportResult {
@@ -237,26 +329,44 @@ async function streamQueryToCompressed(options: {
   }
 }
 
-function sqlLiteral(value: unknown): string {
-  if (value === null || value === undefined) {
-    return 'NULL';
+function highestCompletedSeq(
+  completedKeys: string[],
+  prefix: string,
+  qualified: string,
+): number {
+  let seq = 0;
+  const pattern = new RegExp(
+    `^${prefix}:${qualified.replaceAll('.', '\\.')}:(\\d+)$`,
+  );
+
+  for (const completed of completedKeys) {
+    const match = pattern.exec(completed);
+
+    if (match) {
+      seq = Math.max(seq, Number.parseInt(match[1], 10));
+    }
   }
 
-  if (typeof value === 'number' || typeof value === 'bigint') {
-    return String(value);
+  return seq;
+}
+
+function shouldAbortAsCancel(
+  signal: AbortSignal | undefined,
+  error: unknown,
+): boolean {
+  if (signal?.aborted) {
+    return true;
   }
 
-  if (value instanceof Date) {
-    return `'${value.toISOString()}'`;
+  if (!(error instanceof Error)) {
+    return false;
   }
 
-  if (typeof value === 'boolean') {
-    return value ? '1' : '0';
+  if (isMssqlPermissionError(error.message)) {
+    return false;
   }
 
-  const text = String(value).replaceAll("'", "''");
-
-  return `N'${text}'`;
+  return /cancel|abort|timeout|terminated/i.test(error.message);
 }
 
 export async function backupMssqlSnapshot(options: {
@@ -285,6 +395,9 @@ export async function backupMssqlSnapshot(options: {
     progress,
     cancelRegistry,
   } = options;
+  const forceFull = mode === 'full';
+  const chunkPrefix = forceFull ? 'full' : 'append';
+  const artifactDirName = forceFull ? 'full' : 'append';
   const rowLimit = devRowLimit > 0 ? devRowLimit : undefined;
   const lisChunk =
     rowLimit && rowLimit > 0
@@ -343,7 +456,6 @@ export async function backupMssqlSnapshot(options: {
           await killPool.close();
         }
       } catch (error) {
-        // ALTER ANY CONNECTION may be missing — request.cancel is the primary path
         progress?.onLog(
           `KILL ${activeSpid} failed: ${
             error instanceof Error ? error.message : String(error)
@@ -356,8 +468,29 @@ export async function backupMssqlSnapshot(options: {
 
   try {
     await pool.connect();
-    const tables = await listUserTables(pool);
-    const outDir = path.join(backupDir, 'runs', runId, database, 'full');
+    const { tables, skipped: noSelect } = await listReadableMssqlTables(pool);
+    skippedTables.push(...noSelect);
+
+    if (noSelect.length > 0) {
+      const preview = noSelect
+        .slice(0, 20)
+        .map((t) => `${t.schema}.${t.table}`)
+        .join(', ');
+      const suffix =
+        noSelect.length > 20 ? ` (+${noSelect.length - 20} more)` : '';
+      progress?.onLog(
+        `LIS skipping ${noSelect.length} table(s) without SELECT: ${preview}${suffix}`,
+        'warn',
+      );
+    }
+
+    const outDir = path.join(
+      backupDir,
+      'runs',
+      runId,
+      database,
+      artifactDirName,
+    );
     let tablesDone = 0;
 
     for (const table of tables) {
@@ -365,13 +498,23 @@ export async function backupMssqlSnapshot(options: {
         throw new BackupCancelledError(runId);
       }
 
-      const qualified = `${table.schema}.${table.table}`;
+      const qualified = qualifiedTableName(table.schema, table.table);
       progress?.onTableProgress({
         database,
         table: qualified,
         tablesDone,
         tablesTotal: tables.length,
       });
+
+      if (!forceFull && isLisArchiveTable(table.table)) {
+        skippedTables.push({
+          schema: table.schema,
+          table: table.table,
+          reason: 'archive yearly table — covered by weekly full',
+        });
+        tablesDone += 1;
+        continue;
+      }
 
       try {
         const keyColumn = await findKeysetColumn(
@@ -381,19 +524,38 @@ export async function backupMssqlSnapshot(options: {
         );
 
         if (keyColumn) {
-          let lastValue: unknown;
-          let seq = 0;
-          let tableRows = 0;
-
-          // Resume: find highest completed seq for this table
-          for (const completed of pending.completedChunkKeys) {
-            const match = completed.match(
-              new RegExp(`^full:${qualified.replaceAll('.', '\\.')}:(\\d+)$`),
+          // Incremental without a stored watermark: bootstrap MAX only (no export).
+          if (!forceFull && state.tableWatermarks?.[qualified] === undefined) {
+            const maxKey = await queryMaxKey(
+              pool,
+              table.schema,
+              table.table,
+              keyColumn,
             );
+            state = setTableWatermark(state, qualified, maxKey ?? '0');
+            saveState(backupDir, database, state);
+            progress?.onLog(
+              `${qualified}: bootstrapped table watermark (no export)`,
+            );
+            tablesDone += 1;
+            continue;
+          }
 
-            if (match) {
-              seq = Math.max(seq, Number.parseInt(match[1], 10));
-            }
+          let lastValue: unknown = forceFull
+            ? undefined
+            : state.tableWatermarks?.[qualified];
+          let seq = highestCompletedSeq(
+            pending.completedChunkKeys,
+            chunkPrefix,
+            qualified,
+          );
+          let tableRows = 0;
+          let lastExportedKey: unknown;
+
+          // Resume: if chunks already completed, advance lastValue from tip of last chunk.
+          if (seq > 0 && !forceFull) {
+            // Prefer stored watermark; completed chunks already applied to pending.
+            lastValue = state.tableWatermarks?.[qualified];
           }
 
           // eslint-disable-next-line no-constant-condition
@@ -403,7 +565,7 @@ export async function backupMssqlSnapshot(options: {
             }
 
             const nextSeq = seq + 1;
-            const key = `full:${qualified}:${nextSeq}`;
+            const key = `${chunkPrefix}:${qualified}:${nextSeq}`;
 
             if (pending.completedChunkKeys.includes(key)) {
               seq = nextSeq;
@@ -411,7 +573,7 @@ export async function backupMssqlSnapshot(options: {
             }
 
             const where =
-              lastValue === undefined
+              lastValue === undefined || lastValue === 'full'
                 ? ''
                 : ` WHERE ${quoteIdent(keyColumn)} > ${sqlLiteral(lastValue)}`;
             const query = `
@@ -460,12 +622,16 @@ export async function backupMssqlSnapshot(options: {
               bytes: exported.bytes,
               sha256: exported.sha256,
               md5: exported.md5,
-              fromExclusive: lastValue === undefined ? '0' : String(lastValue),
+              fromExclusive:
+                lastValue === undefined || lastValue === 'full'
+                  ? '0'
+                  : String(lastValue),
               toInclusive: String(exported.lastKeyValue ?? ''),
             });
             pending = markChunkComplete(pending, key);
             state = persistPending(backupDir, database, state, pending);
             lastValue = exported.lastKeyValue;
+            lastExportedKey = exported.lastKeyValue;
             seq = nextSeq;
             tableRows += exported.rowCount;
             progress?.onTableProgress({
@@ -485,8 +651,33 @@ export async function backupMssqlSnapshot(options: {
               break;
             }
           }
+
+          if (lastExportedKey !== undefined) {
+            state = setTableWatermark(
+              state,
+              qualified,
+              String(lastExportedKey),
+            );
+          } else if (forceFull) {
+            const maxKey = await queryMaxKey(
+              pool,
+              table.schema,
+              table.table,
+              keyColumn,
+            );
+            state = setTableWatermark(state, qualified, maxKey ?? '0');
+          }
+
+          saveState(backupDir, database, state);
         } else {
-          const key = `full:${qualified}`;
+          // No keyset column: full-stream the table (small tables / fallback).
+          if (!forceFull && state.tableWatermarks?.[qualified] === 'full') {
+            // Already baseline-marked; skip nightly re-dump of unkeyed tables.
+            tablesDone += 1;
+            continue;
+          }
+
+          const key = `${chunkPrefix}:${qualified}`;
 
           if (pending.completedChunkKeys.includes(key)) {
             tablesDone += 1;
@@ -547,13 +738,12 @@ export async function backupMssqlSnapshot(options: {
               bytesDelta: exported.bytes,
             });
           }
+
+          state = setTableWatermark(state, qualified, 'full');
+          saveState(backupDir, database, state);
         }
       } catch (error) {
-        if (
-          signal?.aborted ||
-          (error instanceof Error &&
-            /cancel|abort|timeout|terminated/i.test(error.message))
-        ) {
+        if (shouldAbortAsCancel(signal, error)) {
           throw new BackupCancelledError(runId);
         }
 

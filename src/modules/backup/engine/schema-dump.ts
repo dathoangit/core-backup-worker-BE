@@ -1,20 +1,25 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
+import { type TableRef } from '../types';
 import {
   spawnIsolated,
   waitForProcess,
   writeStreamToCompressedFile,
 } from './compressed-writer';
 import { qualifyTable } from './copy-writer';
+import { writePgDumpFilterFile } from './pg-filter';
 
 export function buildSchemaDumpArgs(options: {
   host: string;
   port: number;
   user: string;
   database: string;
+  filterFile?: string;
+  /** @deprecated Prefer filterFile; kept for tests that assert legacy shape. */
   schemas?: string[];
-  excludeTables?: Array<{ schema: string; table: string }>;
+  /** @deprecated Prefer filterFile. */
+  excludeTables?: TableRef[];
 }): string[] {
   const args = [
     '-n',
@@ -32,6 +37,12 @@ export function buildSchemaDumpArgs(options: {
     '--no-owner',
     '--no-privileges',
   ];
+
+  if (options.filterFile) {
+    args.push(`--filter=${options.filterFile}`);
+
+    return args;
+  }
 
   if (options.schemas && options.schemas.length > 0) {
     for (const schema of options.schemas) {
@@ -53,7 +64,9 @@ export async function dumpPostgresSchema(options: {
   password?: string;
   database: string;
   schemas?: string[];
-  excludeTables?: Array<{ schema: string; table: string }>;
+  excludeTables?: TableRef[];
+  includeTables?: TableRef[];
+  filterFile?: string;
   outputPath: string;
   signal?: AbortSignal;
 }): Promise<string> {
@@ -65,24 +78,51 @@ export async function dumpPostgresSchema(options: {
     database,
     schemas,
     excludeTables,
+    includeTables,
     outputPath,
     signal,
   } = options;
 
   fs.mkdirSync(path.dirname(outputPath), { recursive: true });
 
+  let filterFile = options.filterFile;
+
+  if (
+    !filterFile &&
+    ((schemas && schemas.length > 0) ||
+      (excludeTables && excludeTables.length > 0) ||
+      (includeTables && includeTables.length > 0))
+  ) {
+    filterFile = path.join(
+      path.dirname(outputPath),
+      `${path.basename(outputPath)}.filter`,
+    );
+    await writePgDumpFilterFile(filterFile, {
+      includeSchemas:
+        includeTables && includeTables.length > 0 ? undefined : schemas,
+      excludeTables,
+      includeTables,
+    });
+  }
+
   const args = buildSchemaDumpArgs({
     host,
     port,
     user,
     database,
-    schemas,
-    excludeTables,
+    filterFile,
+    schemas: filterFile ? undefined : schemas,
+    excludeTables: filterFile ? undefined : excludeTables,
   });
 
-  const dumpProc = spawnIsolated('nice', args, {
-    PGPASSWORD: password ?? '',
-  });
+  const dumpProc = spawnIsolated(
+    'nice',
+    args,
+    {
+      PGPASSWORD: password ?? '',
+    },
+    { stdout: 'consume', closeStdin: true },
+  );
 
   const abortHandler = (): void => {
     if (dumpProc.exitCode === null && !dumpProc.killed) {
@@ -97,7 +137,9 @@ export async function dumpPostgresSchema(options: {
       writeStreamToCompressedFile(dumpProc.stdout!, outputPath, {
         signal,
       }),
-      waitForProcess(dumpProc, 'pg_dump-schema', [0]),
+      waitForProcess(dumpProc, 'pg_dump-schema', [0], {
+        absoluteTimeoutMs: 6 * 60 * 60 * 1000,
+      }),
     ]);
   } finally {
     signal?.removeEventListener('abort', abortHandler);

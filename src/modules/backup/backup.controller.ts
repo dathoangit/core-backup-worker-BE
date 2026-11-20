@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Body,
   Controller,
   Get,
@@ -14,6 +15,7 @@ import { IsString, MinLength } from 'class-validator';
 import { Auth } from '../../decorators';
 import { BackupService } from './backup.service';
 import { BackupFilesService } from './files/backup-files.service';
+import { BackupLookupService } from './lookup/backup-lookup.service';
 import { type BackupMode, type SourceGroup } from './types';
 
 class BackupFileChecksumDto {
@@ -28,6 +30,7 @@ export class BackupController {
   constructor(
     private readonly backupService: BackupService,
     private readonly backupFiles: BackupFilesService,
+    private readonly backupLookup: BackupLookupService,
   ) {}
 
   @Post('runs')
@@ -116,10 +119,35 @@ export class BackupController {
     return this.backupService.getRestorePlan(database);
   }
 
+  @Get('lookup')
+  @Auth()
+  lookup(
+    @Query('q') q?: string,
+    @Query('compareLive') compareLiveRaw?: string,
+  ) {
+    if (!q?.trim()) {
+      throw new BadRequestException('Query parameter q is required');
+    }
+
+    const compareLive = !['0', 'false', 'no', 'off'].includes(
+      String(compareLiveRaw ?? 'true')
+        .trim()
+        .toLowerCase(),
+    );
+
+    return this.backupLookup.lookupPatientHistory(q.trim(), compareLive);
+  }
+
   @Get('files/tree')
   @Auth()
   getFilesTree() {
     return this.backupFiles.getTree();
+  }
+
+  @Get('folders')
+  @Auth()
+  listFolders() {
+    return this.backupFiles.listFolders();
   }
 
   @Get('files')

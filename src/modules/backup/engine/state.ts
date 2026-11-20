@@ -45,6 +45,10 @@ export function loadState(
     initialFullDone: Boolean(parsed.initialFullDone),
     profile: parsed.profile ?? profile,
     updatedAt: parsed.updatedAt ?? new Date().toISOString(),
+    tableWatermarks:
+      parsed.tableWatermarks && typeof parsed.tableWatermarks === 'object'
+        ? parsed.tableWatermarks
+        : undefined,
   };
 }
 

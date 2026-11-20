@@ -1,10 +1,13 @@
 # Phân tích hiệu quả backup — 25–26/10/2026
 
-**Cập nhật mới nhất:** 2026-10-26 **10:30** Asia/Ho_Chi_Minh (sự cố lỗi full)  
+> **Lịch sử.** Snapshot phân tích 25–26/10/2026. Không dùng làm lịch/config hiện tại.  
+> Canonical: [`luong-he-thong.md`](./luong-he-thong.md) · [`lich-backup-hien-tai.md`](./lich-backup-hien-tai.md).
+
+**Cập nhật lúc ghi:** 2026-10-26 **10:30** Asia/Ho_Chi_Minh (sự cố lỗi full)  
 **Server:** `xp-cntt-server`  
 **Mốc trước:** 08:02 (job còn chạy) · 25/10 22:20–22:36 (giữ ở §8–§9)
 
-Doc hiện trạng hệ thống: [`backup-he-thong-va-hien-trang.md`](./backup-he-thong-va-hien-trang.md).
+Snapshot hiện trạng cùng kỳ: [`backup-he-thong-va-hien-trang.md`](./backup-he-thong-va-hien-trang.md).
 
 ---
 

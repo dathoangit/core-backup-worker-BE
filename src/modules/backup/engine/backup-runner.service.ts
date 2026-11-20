@@ -29,8 +29,12 @@ import {
   upsertDatabaseResult,
   writeManifest,
 } from './manifest';
+import { writeSkippedTablesFile } from './pg-filter';
 import { backupAdempiereDatabase } from './profiles/adempiere.profile';
-import { backupEnversDatabase } from './profiles/envers.profile';
+import {
+  backupEnversDatabase,
+  schemasForEnversDatabase,
+} from './profiles/envers.profile';
 import { backupMssqlSnapshot } from './profiles/mssql-snapshot.profile';
 import { backupPgLogicalDump } from './profiles/pg-logical-dump.profile';
 import { listRelationsWithoutDumpAccess } from './schema';
@@ -332,6 +336,11 @@ export class BackupRunnerService {
           };
         }
 
+        const preferredSchemas =
+          source.group === 'HIS'
+            ? ['adempiere']
+            : schemasForEnversDatabase(database);
+
         return await backupPgLogicalDump({
           source,
           database,
@@ -339,7 +348,8 @@ export class BackupRunnerService {
           runId,
           jobs: config.logicalJobs,
           excludeTableData: config.logicalExcludeTableData,
-          preferredSchemas: source.group === 'HIS' ? ['adempiere'] : undefined,
+          preferredSchemas,
+          verifyArchive: config.verifyArchive,
           signal,
           progress: sink,
         });
@@ -374,7 +384,9 @@ export class BackupRunnerService {
 
       if (source.group === 'HIS' && database === 'produce') {
         if (mode === 'full') {
-          const excludeTables = await listRelationsWithoutDumpAccess(client);
+          const excludeTables = await listRelationsWithoutDumpAccess(client, [
+            'adempiere',
+          ]);
           await dumpPostgresSchema({
             host: source.host,
             port: source.port,
@@ -413,7 +425,11 @@ export class BackupRunnerService {
 
       if (source.group === 'EMR' || source.group === 'BADL') {
         if (mode === 'full') {
-          const excludeTables = await listRelationsWithoutDumpAccess(client);
+          const emrSchemas = schemasForEnversDatabase(database);
+          const excludeTables = await listRelationsWithoutDumpAccess(
+            client,
+            emrSchemas,
+          );
           const schemaPath = path.join(
             volumeDir,
             'runs',
@@ -430,7 +446,7 @@ export class BackupRunnerService {
               user: source.user,
               password: source.password,
               database,
-              schemas: undefined,
+              schemas: emrSchemas,
               excludeTables,
               outputPath: schemaPath,
               signal,
@@ -529,12 +545,21 @@ export class BackupRunnerService {
     database: string,
     result: DatabaseRunResult,
   ): Promise<DatabaseRunResult> {
+    const dbRunDir = path.join(volumeDir, 'runs', runId, database);
+
+    try {
+      await writeSkippedTablesFile(dbRunDir, result.skippedTables ?? []);
+    } catch (error) {
+      this.logger.warn(
+        `run=${runId} skipped-tables.json write failed for ${database}: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+
     if (result.status === 'ok') {
       try {
-        await writeDatabaseSha256Sums(
-          path.join(volumeDir, 'runs', runId, database),
-          result,
-        );
+        await writeDatabaseSha256Sums(dbRunDir, result);
       } catch (error) {
         this.logger.warn(
           `run=${runId} SHA256SUMS write failed for ${database}: ${

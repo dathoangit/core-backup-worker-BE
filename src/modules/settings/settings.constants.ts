@@ -132,6 +132,16 @@ export const SETTING_KEY_DEFS: SettingKeyDef[] = [
     category: 'alerts',
     isSecret: false,
   },
+  {
+    key: 'ALERT_STUCK_RUN_HOURS',
+    category: 'alerts',
+    isSecret: false,
+  },
+  {
+    key: 'ALERT_STUCK_PROGRESS_MINUTES',
+    category: 'alerts',
+    isSecret: false,
+  },
   ...PER_DB_INCREMENTAL_CRON_DEFS,
 ];
 
