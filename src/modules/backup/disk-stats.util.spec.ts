@@ -1,10 +1,12 @@
 import path from 'node:path';
 
 import {
+  applyDemoDiskFill,
   composeDiskUsage,
   formatBytesShort,
   parseDuDatabaseBytes,
   parseDuTotalBytes,
+  readDemoUsedPercent,
 } from './disk-stats.util';
 
 describe('disk-stats.util', () => {
@@ -78,5 +80,39 @@ describe('disk-stats.util', () => {
       ['signer', 60],
       ['free', 400],
     ]);
+  });
+
+  it('applies a demo fill at the requested used percent', () => {
+    const usage = applyDemoDiskFill(
+      {
+        path: '/backup',
+        exists: true,
+        totalBytes: 10_000,
+        usedBytes: 100,
+        freeBytes: 9900,
+        availableBytes: 9900,
+        usedPercent: 1,
+        folders: [],
+      },
+      40,
+    );
+
+    expect(usage.usedPercent).toBe(40);
+    expect(usage.usedBytes).toBe(4000);
+    expect(usage.freeBytes).toBe(6000);
+    expect(usage.folders.some((folder) => folder.id === 'produce')).toBe(true);
+    expect(usage.folders.some((folder) => folder.id === 'LabconnXP')).toBe(
+      true,
+    );
+    expect(usage.folders.find((folder) => folder.id === 'free')?.bytes).toBe(
+      6000,
+    );
+  });
+
+  it('parses demo percent from env-like strings', () => {
+    expect(readDemoUsedPercent('40')).toBe(40);
+    expect(readDemoUsedPercent('')).toBeNull();
+    expect(readDemoUsedPercent('0')).toBeNull();
+    expect(readDemoUsedPercent('100')).toBeNull();
   });
 });

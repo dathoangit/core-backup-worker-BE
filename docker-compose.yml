@@ -10,6 +10,8 @@ services:
     environment:
       # First boot seeds app_settings from this file (encrypts *_PASSWORD). Optional after seed.
       SETTINGS_SEED_FILE: /app/.env.settings
+      # Empty default = real disk stats (set 1–99 only for wallboard demos).
+      BACKUP_DISK_DEMO_USED_PERCENT: '${BACKUP_DISK_DEMO_USED_PERCENT:-}'
     ports:
       - '${HOST_PORT:-3000}:3000'
     volumes:
@@ -46,6 +48,7 @@ services:
       - .env
     environment:
       SETTINGS_SEED_FILE: /app/.env.settings
+      BACKUP_DISK_DEMO_USED_PERCENT: '${BACKUP_DISK_DEMO_USED_PERCENT:-}'
     volumes:
       - /mnt/5AE4E9F5E4E9D375/backup-storage:/app/backup-storage
       - /etc/localtime:/etc/localtime:ro

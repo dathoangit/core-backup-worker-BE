@@ -10,7 +10,7 @@ import { type Subscription } from 'rxjs';
 import { LessThan, type Repository } from 'typeorm';
 
 import { BackupConfigService } from '../backup/backup-config.service';
-import { collectBackupDiskUsage } from '../backup/disk-stats.util';
+import { readBackupDiskCapacity } from '../backup/disk-stats.util';
 import { BackupRunEntity } from '../backup/entities/backup-run.entity';
 import { BackupEventsService } from '../backup/events/backup-events.service';
 import { type BackupRunStatusEvent } from '../backup/events/backup-events.types';
@@ -84,7 +84,7 @@ export class AlertService implements OnModuleInit, OnModuleDestroy {
   async checkDiskThreshold(): Promise<void> {
     try {
       const settings = await this.backupConfig.getSettings();
-      const disk = await collectBackupDiskUsage({
+      const disk = readBackupDiskCapacity({
         diskPath: settings.backupRoot ?? settings.backupDir,
         metaPath: settings.backupDir,
         volumePaths: [

@@ -48,6 +48,28 @@ function resolveUnauthorizedMessage(info: unknown): string {
   return 'Unauthorized';
 }
 
+function infoMessageText(info: unknown): string {
+  if (info && typeof info === 'object' && 'message' in info) {
+    return String((info as { message?: string }).message);
+  }
+
+  return String(info ?? 'n/a');
+}
+
+/** Missing credentials on SSE/EventSource reconnects — keep 401, skip log spam. */
+function isMissingCredentialFailure(
+  authorization: string | undefined,
+  info: unknown,
+): boolean {
+  if (hasBearerTokenAttempt(authorization)) {
+    return false;
+  }
+
+  const message = infoMessageText(info).toLowerCase();
+
+  return message.includes('no auth token');
+}
+
 function logAuthFailure(
   logger: Logger,
   request: IHttpLikeRequest,
@@ -55,13 +77,14 @@ function logAuthFailure(
   info: unknown,
   err: unknown,
 ): void {
+  if (isMissingCredentialFailure(authorization, info)) {
+    return;
+  }
+
   const tokenPreview = authorization?.startsWith('Bearer ')
     ? `${authorization.slice(0, 24)}...`
     : authorization ?? 'missing';
-  const infoMessage =
-    info && typeof info === 'object' && 'message' in info
-      ? String((info as { message?: string }).message)
-      : String(info ?? 'n/a');
+  const infoMessage = infoMessageText(info);
   const errMessage =
     err && typeof err === 'object' && 'message' in err
       ? String((err as { message?: string }).message)

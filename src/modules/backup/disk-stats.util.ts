@@ -37,7 +37,8 @@ export interface IBackupDiskUsageInput {
   volumePaths: string[];
 }
 
-const CACHE_TTL_MS = 60_000;
+/** Folder breakdown via `du` is expensive on NTFS; keep results for a wallboard cycle. */
+const CACHE_TTL_MS = 5 * 60_000;
 const OTHER_FOLDER: Pick<IDiskFolderUsage, 'id' | 'label'> = {
   id: 'other',
   label: 'Khác',
@@ -53,7 +54,13 @@ interface ICacheEntry {
   value: IBackupDiskUsage;
 }
 
+interface IInflightEntry {
+  key: string;
+  promise: Promise<IBackupDiskUsage>;
+}
+
 let cache: ICacheEntry | null = null;
+let inflight: IInflightEntry | null = null;
 
 function readStatFs(targetPath: string): {
   totalBytes: number;
@@ -79,6 +86,16 @@ function readStatFs(targetPath: string): {
   } catch {
     return null;
   }
+}
+
+function cacheKey(input: IBackupDiskUsageInput): string {
+  return [input.diskPath, input.metaPath, ...input.volumePaths].join('\0');
+}
+
+/** Clears module cache/inflight — for unit tests only. */
+export function resetBackupDiskUsageCache(): void {
+  cache = null;
+  inflight = null;
 }
 
 function sameOrNested(parent: string, child: string): boolean {
@@ -172,6 +189,80 @@ export function parseDuTotalBytes(stdout: string): number {
   const kilobytes = Number(match[1]);
 
   return Number.isFinite(kilobytes) && kilobytes > 0 ? kilobytes * 1024 : 0;
+}
+
+/**
+ * Wallboard demo fill: keep real total capacity, replace used/free/folders so the
+ * chart shows ~`usedPercent` full with a realistic mix of database slices.
+ * Enable with BACKUP_DISK_DEMO_USED_PERCENT=40 (1–99).
+ */
+export function applyDemoDiskFill(
+  disk: IBackupDiskUsage,
+  usedPercent: number,
+): IBackupDiskUsage {
+  if (!disk.exists || disk.totalBytes <= 0) {
+    return disk;
+  }
+
+  const clamped = Math.min(99, Math.max(1, usedPercent));
+  const usedBytes = Math.floor((disk.totalBytes * clamped) / 100);
+  const freeBytes = Math.max(0, disk.totalBytes - usedBytes);
+
+  /** Share of *used* space (must sum to 1). */
+  const shares: Array<{ id: string; label: string; share: number }> = [
+    { id: 'produce', label: 'produce', share: 0.42 },
+    { id: 'LabconnXP', label: 'LabconnXP', share: 0.22 },
+    { id: 'signer', label: 'signer', share: 0.08 },
+    { id: 'file_service', label: 'file_service', share: 0.06 },
+    { id: 'html_editor', label: 'html_editor', share: 0.05 },
+    { id: 'phat_thuoc', label: 'phat_thuoc', share: 0.03 },
+    { id: 'LabInventory_XP', label: 'LabInventory_XP', share: 0.02 },
+    { id: 'meta', label: 'Meta', share: 0.02 },
+  ];
+
+  const folders: IDiskFolderUsage[] = shares.map((row) => ({
+    id: row.id,
+    label: row.label,
+    bytes: Math.floor(usedBytes * row.share),
+  }));
+
+  const assigned = folders.reduce((sum, folder) => sum + folder.bytes, 0);
+  const otherBytes = Math.max(0, usedBytes - assigned);
+
+  if (otherBytes > 0) {
+    folders.push({ ...OTHER_FOLDER, bytes: otherBytes });
+  }
+
+  folders.sort((a, b) => b.bytes - a.bytes || a.label.localeCompare(b.label));
+
+  if (freeBytes > 0) {
+    folders.push({ ...FREE_FOLDER, bytes: freeBytes });
+  }
+
+  return {
+    ...disk,
+    usedBytes,
+    freeBytes,
+    availableBytes: freeBytes,
+    usedPercent: clamped,
+    folders,
+  };
+}
+
+export function readDemoUsedPercent(
+  raw: string | undefined = process.env.BACKUP_DISK_DEMO_USED_PERCENT,
+): number | null {
+  if (raw === undefined || raw.trim() === '') {
+    return null;
+  }
+
+  const value = Number.parseFloat(raw);
+
+  if (!Number.isFinite(value) || value <= 0 || value >= 100) {
+    return null;
+  }
+
+  return value;
 }
 
 export function composeDiskUsage(input: {
@@ -362,20 +453,86 @@ async function measureBackupDisk(
   });
 }
 
+/**
+ * Filesystem capacity only (`statfs`). Used by disk-space alerts so cron never
+ * walks the backup tree with `du`.
+ */
+export function readBackupDiskCapacity(
+  input: IBackupDiskUsageInput,
+): IBackupDiskUsage {
+  const volumePaths = input.volumePaths.filter((volumePath) =>
+    Boolean(volumePath.trim()),
+  );
+  const statTarget = findExistingPath([
+    input.diskPath,
+    input.metaPath,
+    ...volumePaths,
+  ]);
+
+  if (!statTarget) {
+    return emptyDisk(input.diskPath);
+  }
+
+  const stat = readStatFs(statTarget);
+
+  if (!stat) {
+    return {
+      ...emptyDisk(input.diskPath || statTarget),
+      exists: true,
+    };
+  }
+
+  return composeDiskUsage({
+    path: input.diskPath || statTarget,
+    exists: true,
+    totalBytes: stat.totalBytes,
+    freeBytes: stat.freeBytes,
+    availableBytes: stat.availableBytes,
+    folders: [],
+  });
+}
+
+async function measureAndCache(
+  input: IBackupDiskUsageInput,
+  key: string,
+): Promise<IBackupDiskUsage> {
+  let value = await measureBackupDisk(input);
+  const demoPercent = readDemoUsedPercent();
+
+  if (demoPercent != null) {
+    value = applyDemoDiskFill(value, demoPercent);
+  }
+
+  // Stamp TTL after the scan finishes so a multi-minute `du` still caches.
+  cache = { key, at: Date.now(), value };
+
+  return value;
+}
+
 export async function collectBackupDiskUsage(
   input: IBackupDiskUsageInput,
 ): Promise<IBackupDiskUsage> {
-  const key = [input.diskPath, input.metaPath, ...input.volumePaths].join('\0');
+  const key = cacheKey(input);
   const now = Date.now();
 
   if (cache && cache.key === key && now - cache.at < CACHE_TTL_MS) {
     return cache.value;
   }
 
-  const value = await measureBackupDisk(input);
-  cache = { key, at: now, value };
+  if (inflight?.key === key) {
+    return inflight.promise;
+  }
 
-  return value;
+  const promise = measureAndCache(input, key);
+  inflight = { key, promise };
+
+  try {
+    return await promise;
+  } finally {
+    if (inflight?.promise === promise) {
+      inflight = null;
+    }
+  }
 }
 
 export function formatBytesShort(bytes: number): string {
